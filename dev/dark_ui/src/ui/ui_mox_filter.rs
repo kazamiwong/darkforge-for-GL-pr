@@ -5,7 +5,7 @@ use super::reforge::wtype_name;
 use super::*;
 use crate::data::Metrics;
 
-pub(super) const F_CONDS: usize = 32;
+pub(super) const F_CONDS: usize = 31;
 pub(super) const F_VIS: usize = 9;
 const F_ROWS: f32 = 56.0;
 const RESULT_VIS: usize = LIST_VIS;
@@ -82,7 +82,6 @@ pub(super) enum Kind {
     CapInt,
     CapFai,
     CapArc,
-    Crit,
     SpellPower,
     Guard,
     Boost,
@@ -90,7 +89,7 @@ pub(super) enum Kind {
 
 impl Kind {
     fn shield_only(self) -> bool {
-        matches!(self, Kind::Crit | Kind::Guard | Kind::Boost)
+        matches!(self, Kind::Guard | Kind::Boost)
     }
     fn category(self) -> bool {
         matches!(self, Kind::Spec | Kind::School | Kind::Status)
@@ -107,7 +106,7 @@ impl Kind {
             Kind::Weight => 0.5,
             Kind::Level | Kind::Overlimit => 1.0,
             Kind::CapStr | Kind::CapDex | Kind::CapInt | Kind::CapFai | Kind::CapArc => 5.0,
-            Kind::Crit | Kind::Guard | Kind::Boost => 5.0,
+            Kind::Guard | Kind::Boost => 5.0,
             Kind::SpellPower => 100.0,
             Kind::PhysA | Kind::MagicA | Kind::FireA | Kind::ThunderA | Kind::HolyA | Kind::TotalAtk => 100.0,
             _ => 10.0,
@@ -138,7 +137,6 @@ impl Kind {
                 let i = match self { Kind::CapStr => 0, Kind::CapDex => 1, Kind::CapInt => 2, Kind::CapFai => 3, _ => 4 };
                 format!("{}{}", STAT_NAMES[l][i], t("上限", " cap"))
             }
-            Kind::Crit => t("致命一击", "Critical"),
             Kind::SpellPower => t("法术强度", "Spell power"),
             Kind::Guard => t("防御减伤", "Guarded negation"),
             Kind::Boost => t("防御强度", "Guard boost"),
@@ -154,7 +152,7 @@ fn all_kinds() -> Vec<Kind> {
         Kind::PhysA, Kind::MagicA, Kind::FireA, Kind::ThunderA, Kind::HolyA,
         Kind::TotalAtk,
         Kind::CapStr, Kind::CapDex, Kind::CapInt, Kind::CapFai, Kind::CapArc,
-        Kind::Crit, Kind::SpellPower, Kind::Guard, Kind::Boost,
+        Kind::SpellPower, Kind::Guard, Kind::Boost,
     ]
 }
 
@@ -363,7 +361,6 @@ impl FilterState {
             Kind::TotalAtk => (0..5).map(|e| atk(e).0 + atk(e).1).sum(),
             Kind::CapStr => m.cap_at(0, preview), Kind::CapDex => m.cap_at(1, preview), Kind::CapInt => m.cap_at(2, preview),
             Kind::CapFai => m.cap_at(3, preview), Kind::CapArc => m.cap_at(4, preview),
-            Kind::Crit => (if preview { m.p_crit } else { m.crit }) as f32,
             Kind::SpellPower => if preview { m.p_spell } else { m.spell },
             Kind::Guard => (0..5).map(|e| if preview { m.p_guard[e] } else { m.guard[e] }).fold(0.0, f32::max),
             Kind::Boost => (if preview { m.p_boost } else { m.boost }) as f32,
@@ -1684,5 +1681,15 @@ mod tests {
         w.refresh_views();
         assert_eq!(w.v_filter.len(), 2, "<=1 只应包含 0% 和 1%，不能包含 10%");
         assert!(!w.v_filter.contains(&2));
+    }
+
+    #[test]
+    fn critical_is_not_a_single_filter() {
+        let mut w = Workshop::default();
+        w.f.ensure();
+        assert_eq!(F_CONDS, all_kinds().len(), "条件数量应等于条件种类数");
+        assert_eq!(F_CONDS, 31, "删除致命一击后应为 31 个条件");
+        let labels: Vec<String> = w.f.conds.iter().map(|c| c.kind.label(0, &w.codex)).collect();
+        assert!(!labels.iter().any(|x| x == "致命一击"), "单项筛选不应再出现致命一击");
     }
 }
