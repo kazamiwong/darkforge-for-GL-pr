@@ -3763,32 +3763,64 @@ fn lock_set_call(slot: i32, base: u32, mark: bool) -> u32 {
     unsafe { f(slot, 0, base, mark as u32) }
 }
 
+/// 名单按 base 存，界面按配方序号更新；同 base 的多把都要回，且不能重复。
+fn ids_of_bases(pairs: &[(u32, u32)], bases: &[u32]) -> Vec<u32> {
+    let want: HashSet<u32> = bases.iter().copied().collect();
+    let mut seen = HashSet::new();
+    pairs.iter().filter(|(_, b)| want.contains(b)).filter_map(|(k, _)| seen.insert(*k).then_some(*k)).collect()
+}
+
 /// 批量锁定 / 取消锁定：每把都交给 dark_lock 的导出（它会顺带取消弃置），一次汇总结果。
-pub(in crate::gear) fn lock_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), ids: &[u32], mark: bool) -> Result<[String; 2], [String; 2]> {
+/// 返回 (结果文字, 锁定状态真正变化的武器序号, 被顺带取消弃置的武器序号)。
+pub(in crate::gear) fn lock_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), ids: &[u32], mark: bool) -> Result<([String; 2], Vec<u32>, Vec<u32>), [String; 2]> {
     let e = |zh: &str, en: &str| [zh.to_string(), en.to_string()];
-    let mut bases = HashSet::new();
-    let mut changed = 0usize;
+    // dark_lock 锁定时会清弃置，但它只报锁定状态变没变；这里在调用前后各读一次弃置名单，
+    // 才能把真正清掉的标记也告诉界面（界面不能盲改全部选中项）
+    let disc_before = if mark { discard_keys(&discard_text(), who) } else { HashSet::new() };
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut bases: Vec<u32> = Vec::new();
     let mut skipped = 0usize;
     for &k in ids {
-        let Some((slot, base, _)) = weapon_slot_base(d, st, pgd, k) else { skipped += 1; continue };
-        if !bases.insert(base) { continue; }
-        match lock_set_call(slot, base, mark) {
-            2 => changed += 1,
+        let Some((_slot, base, _)) = weapon_slot_base(d, st, pgd, k) else { skipped += 1; continue };
+        pairs.push((k, base));
+        if !bases.contains(&base) { bases.push(base); }
+    }
+    if pairs.is_empty() {
+        return Err(e("没有可以锁定的武器（不在背包里的不算）", "No armaments can be locked (ones outside the inventory don't count)"));
+    }
+    let mut changed_bases: Vec<u32> = Vec::new();
+    for base in &bases {
+        match lock_set_call(0, *base, mark) {
+            2 => changed_bases.push(*base),
             1 => {}
             _ => skipped += 1,
         }
     }
-    if changed == 0 {
-        return Err(e("没有改成锁定状态（dark_lock 没加载，或者这些武器不在背包里）", "Nothing was locked (dark_lock isn't loaded, or the armaments aren't in your inventory)"));
+    let cleared_bases: Vec<u32> = if mark {
+        let after = discard_keys(&discard_text(), who);
+        disc_before.iter().copied().filter(|b| bases.contains(b) && !after.contains(b)).collect()
+    } else {
+        Vec::new()
+    };
+    if changed_bases.is_empty() && cleared_bases.is_empty() {
+        return Err(e("没有改成锁定状态（dark_lock 没加载，或者状态本来就没变）", "Nothing was locked (dark_lock isn't loaded, or the state was already up to date)"));
     }
-    let _ = (st, who);
-    log(&format!("批量锁定：{} {} 把，跳过 {} 把", who.1, if mark { "锁上" } else { "解锁" }, skipped));
+    let changed_ids = ids_of_bases(&pairs, &changed_bases);
+    let discard_ids = ids_of_bases(&pairs, &cleared_bases);
+    let changed = changed_bases.len();
+    log(&format!("批量锁定：{} {} {} 把，跳过 {} 把", who.1, if mark { "锁上" } else { "解锁" }, changed, skipped));
     let tail = if skipped > 0 { format!("（跳过 {} 把）", skipped) } else { String::new() };
-    Ok(if mark {
-        [format!("已锁定 {changed} 把{tail}"), format!("{changed} armaments locked{tail}")]
+    let msg = if mark {
+        if changed == 0 {
+            [format!("已取消弃置 {} 把{tail}", cleared_bases.len()), format!("{} discard marks cleared{tail}", cleared_bases.len())]
+        } else {
+            let extra = if cleared_bases.is_empty() { String::new() } else { format!("（同时取消弃置 {} 把）", cleared_bases.len()) };
+            [format!("已锁定 {changed} 把{extra}{tail}"), format!("{changed} armaments locked{extra}{tail}")]
+        }
     } else {
         [format!("已解锁 {changed} 把{tail}"), format!("{changed} armaments unlocked{tail}")]
-    })
+    };
+    Ok((msg, changed_ids, discard_ids))
 }
 
 /// 锁定名单变了以后要做的：(改回原价的 [(物品, 原价)], 改成 -1 的 [(物品, 现在的价)])。

@@ -49,7 +49,7 @@
 //! 上面那些明细行（tgt aff aup aovl acut tal / wpn watk … wfx / opt nopt）界面用 dr_ws_want 要看得见的行 ± 余量，游戏线程算好攒在 dr_ws_get(3)，取走就清空。
 //! 要的格式一行一种：a <防具序号,…> / w <武器序号,…> / o <来源> <第 k 条> <目标序号,…> / s（关键词搜索用的文字，第一次搜索时才要）
 //! 搜索文字分几帧算完（SEARCH_PER_TICK），一样从 get(3) 取：sa <防具序号> <文字> / sw <武器序号> <文字>，全部发完一行 sdone。文字里 \x01 前是名字、后是说明（拼音首字母只认名字）
-//! 筛选页弃置只改标记、不改数值，从 get(3) 取增量：wd <武器序号> <弃置 0|1>。界面改完这几个标记就行，不用重新生成快照、更不用重算 m 行
+//! 筛选页弃置只改标记、不改数值，从 get(3) 取增量：wd <武器序号> <弃置 0|1> / wl <武器序号> <锁定 0|1>。界面改完这几个标记就行，不用重新生成快照、更不用重算 m 行
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -62,8 +62,9 @@ use super::*;
 /// 12 = 快照只有索引，明细按需要来（dr_ws_want、dr_ws_get(3)）；13 = 索引带获得顺序和词条键，want 加 s（搜索文字）；
 /// 14 = 「超限」页武器栏的弃置按钮（dr_ws_discard，快照 w 行末尾多一列弃置 0|1）；
 /// 15 = 「筛选」页（want 加 m 数值批处理、快照 w 行末尾多一列背包格位、dr_ws_discard_set / dr_ws_lock）；
-/// 16 = 筛选数值新增 ms 行（法术强度：当前 / 预览）；17 = 弃置只回增量 wd 行，不再为弃置重建快照
-const API: u32 = 17;
+/// 16 = 筛选数值新增 ms 行（法术强度：当前 / 预览）；17 = 弃置只回增量 wd 行，不再为弃置重建快照；
+/// 18 = 锁定只回增量 wl 行（锁定时清掉的弃置也用 wd 行），不再为锁定重建快照
+const API: u32 = 18;
 /// 搜索用的文字一帧算几件（第一次搜索时才算，分几帧算完不卡）
 const SEARCH_PER_TICK: usize = 32;
 /// 筛选页数值一帧最多算几把（当前 + 预览两套 weapon_info，另受每帧 1 毫秒预算限制）
@@ -419,13 +420,22 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
             "Something went wrong; the lock list may be incomplete.".to_string(),
         ]));
         let lang = ui_lang();
-        let text = match &res {
-            Ok(m) => format!("ok\t{}", m[lang]),
-            Err(m) => format!("err\t{}", m[lang]),
+        let (text, patch) = match &res {
+            Ok((m, ids, discard_ids)) => {
+                let mut p = String::new();
+                for k in ids { p.push_str(&format!("wl\t{k}\t{}\n", mark as u8)); }
+                for k in discard_ids { p.push_str(&format!("wd\t{k}\t0\n")); }
+                (format!("ok\t{}", m[lang]), p)
+            }
+            Err(m) => (format!("err\t{}", m[lang]), String::new()),
         };
+        log(&format!("装备工坊：{}", text.replace('\t', " ")));
         with(|w| {
             w.result = (w.result.0 + 1, text);
-            w.want_snap = true;
+            if !patch.is_empty() {
+                w.patch.0 = w.patch.0.wrapping_add(1);
+                w.patch.1.push_str(&patch);
+            }
         });
     }
     if req.is_some() || reforge.is_some() || ovl.is_some() || aup.is_some() {

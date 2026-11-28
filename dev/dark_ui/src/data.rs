@@ -11,8 +11,9 @@ use hudhook::windows::core::s;
 /// 12 = 快照只有索引，明细按需要来（dr_ws_want、get(3)）；13 = 索引带获得顺序和词条键，want 加 s（搜索文字）；
 /// 14 = 「超限」页武器栏的弃置按钮（dr_ws_discard，快照 w 行末尾多一列弃置 0|1）；
 /// 15 = 「筛选」页（want 加 m 数值批处理、w 行末尾多一列背包格位、dr_ws_discard_set / dr_ws_lock(_set)）；
-/// 16 = 筛选数值新增 ms 行（法术强度：当前 / 预览）；17 = 弃置只回增量 wd 行，不再为弃置重建快照
-pub const API: u32 = 17;
+/// 16 = 筛选数值新增 ms 行（法术强度：当前 / 预览）；17 = 弃置只回增量 wd 行，不再为弃置重建快照；
+/// 18 = 锁定只回增量 wl 行（锁定时清掉的弃置也用 wd 行），不再为锁定重建快照
+pub const API: u32 = 18;
 
 #[derive(Clone, Copy)]
 pub struct Api {
@@ -580,6 +581,10 @@ impl Snap {
                     // 弃置只改标记（不改武器数据）：按配方序号找到那把，局部更新
                     if let Some(i) = wpn(d) { d.weapons[i].discard = n(2) != 0; }
                 }
+                "wl" if f.len() >= 3 => {
+                    // 锁定也只改标记；dark_core 在锁定时若顺带清弃置，会另发 wd 行
+                    if let Some(i) = wpn(d) { d.weapons[i].locked = n(2) != 0; }
+                }
                 "sa" if f.len() >= 3 => _ = d.search.insert((0, n(1) as u32), s(2).to_lowercase()),
                 "sw" if f.len() >= 3 => _ = d.search.insert((1, n(1) as u32), s(2).to_lowercase()),
                 "sdone" => d.search_done = true,
@@ -759,6 +764,15 @@ mod tests {
     fn discard_absent_means_false() {
         let s = Snap::parse("w\t1\t3\t0\t0\t0\t1\t5\t-\n");
         assert!(!s.weapons[0].discard);
+    }
+
+    #[test]
+    fn lock_increment_updates_only_target() {
+        let mut s = Snap::parse("w\t7\t3\t0\t0\t0\t1\t5\t-\t0\t12\nw\t8\t3\t0\t0\t0\t1\t5\t-\t0\t13\n");
+        s.merge("wl\t7\t1\nwd\t7\t0\n");
+        assert!(s.weapons[0].locked, "wl 应该只改目标武器的锁定标记");
+        assert!(!s.weapons[0].discard, "wd 0 应该清掉目标武器的弃置标记");
+        assert!(!s.weapons[1].locked && !s.weapons[1].discard, "其它武器不能被动到");
     }
 
     #[test]

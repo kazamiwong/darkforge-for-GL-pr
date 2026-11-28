@@ -470,8 +470,8 @@ impl Workshop {
             s.merge(text);
         }
         // 搜索文字来了列表要重算
-        // wd 是弃置标记增量：要刷新筛选结果，但快照代数不能变（数值不用重算）
-        if text.lines().any(|l| l.starts_with("wd\t") || l.starts_with("sa\t") || l.starts_with("sw\t") || l == "sdone" || l.starts_with("m\t") || l == "mdone") {
+        // wd / wl 是弃置 / 锁定标记增量：要刷新筛选结果，但快照代数不能变（数值不用重算）
+        if text.lines().any(|l| l.starts_with("wd\t") || l.starts_with("wl\t") || l.starts_with("sa\t") || l.starts_with("sw\t") || l == "sdone" || l.starts_with("m\t") || l == "mdone") {
             self.snap_gen += 1;
         }
     }
