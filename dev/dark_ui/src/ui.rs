@@ -23,7 +23,7 @@ use crate::data::{Aff, CurseRow, NmFam, Opt, Piece, Prev, Snap, Wpn, NM_SLOTS};
 mod codex;
 mod curse;
 mod filter;
-mod local_filter;
+mod ui_mox_filter;
 mod overlimit;
 mod pinyin;
 mod reforge;
@@ -31,7 +31,7 @@ mod seal;
 
 pub use codex::Codex;
 use filter::{Picker, ViewKey};
-use local_filter::FilterState;
+use ui_mox_filter::FilterState;
 
 /// 一张已经能画的图
 #[derive(Clone, Copy)]
@@ -459,7 +459,7 @@ impl Workshop {
         self.snap = Some(snap);
         self.asked.clear();
         self.search_asked = false;
-        local_filter::on_new_snap(self);
+        ui_mox_filter::on_new_snap(self);
         self.snap_gen += 1;
         self.refresh_views();
     }
@@ -480,7 +480,7 @@ impl Workshop {
     pub fn loading(&self) -> bool {
         self.loading > 0
             || (self.search_asked && !self.snap.as_ref().is_some_and(|s| s.search_done))
-            || (self.page == 6 && local_filter::loading(self))
+            || (self.page == 6 && ui_mox_filter::loading(self))
     }
 
     /// 这一帧用得到的明细（看得见的行，前后各留一点余量）里还没要过的，一次要齐。滚动时余量里的行先到，滚进来就已经有了
@@ -496,7 +496,7 @@ impl Workshop {
             self.loading = 30;
         }
         if self.page == 6 {
-            local_filter::request_metrics(self);
+            ui_mox_filter::request_metrics(self);
         }
         let asks = self.asks();
         let Some(s) = &self.snap else { return };
@@ -541,7 +541,7 @@ impl Workshop {
                 let v = near(self.oview(), self.otop, LIST_VIS, LIST_MARGIN, self.osel);
                 if self.otab == 0 { v.into_iter().map(|p| Ask::W(s.weapons[p].idx)).collect() } else { v.into_iter().map(|p| Ask::A(s.pieces[p].idx)).collect() }
             }
-            6 => local_filter::asks(self, s),
+            6 => ui_mox_filter::asks(self, s),
             _ => Vec::new(),
         }
     }
@@ -849,7 +849,7 @@ impl Workshop {
         if a != Act::default() {
             self.follow = true;
         }
-        let data_busy = self.page == 6 && local_filter::data_busy(self);
+        let data_busy = self.page == 6 && ui_mox_filter::data_busy(self);
         if self.waiting || data_busy || self.snap.is_none() {
             if a.b && !self.waiting {
                 self.reqs.push(Req::Close);
@@ -857,7 +857,7 @@ impl Workshop {
             return;
         }
         if self.page == 6 {
-            return local_filter::handle(self, a);
+            return ui_mox_filter::handle(self, a);
         }
         if self.confirm {
             if (a.a || a.y) && self.confirm_ready() {
@@ -990,7 +990,7 @@ impl Workshop {
 
     /// 滚动：（第一行, 一屏几行, 总行数），都按行算（格子一行 GRID_COLS 格）
     fn scroll_info(&self, sc: Scroll) -> (usize, usize, usize) {
-        if let Some(v) = local_filter::scroll_info(self, sc) {
+        if let Some(v) = ui_mox_filter::scroll_info(self, sc) {
             return v;
         }
         match sc {
@@ -1008,7 +1008,7 @@ impl Workshop {
     /// 鼠标翻列表：选中的行留在原地（翻出屏幕也不动），列表不再跟着它
     fn set_top(&mut self, sc: Scroll, top: usize) {
         self.follow = false;
-        if local_filter::set_top(self, sc, top) {
+        if ui_mox_filter::set_top(self, sc, top) {
             return;
         }
         match sc {
@@ -1084,7 +1084,7 @@ impl Workshop {
         let io = ui.io();
         let p = io.mouse_pos;
         // 筛选页的批量确认用 f.pending，也要像其它页的 self.confirm 一样挡住底层点击
-        let confirm = self.confirm || (self.page == 6 && local_filter::confirm_pending(self));
+        let confirm = self.confirm || (self.page == 6 && ui_mox_filter::confirm_pending(self));
         let (picker, menu) = (self.picker.is_some(), self.sort_menu.is_some());
         let allowed = |h: Hit| {
             if confirm {
@@ -1132,7 +1132,7 @@ impl Workshop {
         if !matches!(hit, None | Some(Hit::Area(_) | Hit::Bar(_) | Hit::Guide(_))) {
             self.head = false;
         }
-        if self.page == 6 && local_filter::mouse(self, hit) {
+        if self.page == 6 && ui_mox_filter::mouse(self, hit) {
             return out;
         }
         let a = Act { a: true, ..Act::default() };
@@ -1222,7 +1222,7 @@ impl Workshop {
             }
             Hit::Tab(_) | Hit::WTab(_) | Hit::OTab(_) | Hit::KTab(_) => d.sprite("MENU_FL_Tab_Cursor", x + w / 2.0 - 42.0, y + hh / 2.0 - 36.0, 84.0, 72.0, 0.45),
             Hit::Page(_) | Hit::Guide(_) | Hit::Ok | Hit::Cancel | Hit::KfBtn | Hit::KfClear | Hit::QClear | Hit::SortBtn | Hit::SortOrd => d.rect(x, y, w, hh, GOLD, 0.16),
-            h if local_filter::is_button_hit(h) => d.rect(x, y, w, hh, GOLD, 0.16),
+            h if ui_mox_filter::is_button_hit(h) => d.rect(x, y, w, hh, GOLD, 0.16),
             _ => d.sprite("MENU_FL_Cursor_Wide", x - 8.0, y + 2.0, w + 16.0, hh - 4.0, 0.35),
         }
     }
@@ -1253,7 +1253,7 @@ impl Workshop {
         self.s = (screen[0] / 1920.0).min(screen[1] / 1080.0);
         self.o = [(screen[0] - 1920.0 * self.s) / 2.0, (screen[1] - 1080.0 * self.s) / 2.0];
         self.confirm_t = if self.confirm { self.confirm_t + ui.io().delta_time } else { 0.0 };
-        local_filter::tick_confirm(self, ui.io().delta_time);
+        ui_mox_filter::tick_confirm(self, ui.io().delta_time);
         self.refresh_views();
         let m = self.mouse(ui);
         self.handle(Act { b: act.b || m.b, ..act });
@@ -1278,7 +1278,7 @@ impl Workshop {
             d.sprite_cover("MENU_BaseMain_01", screen, 0.96);
             self.draw_title(&mut d);
             if self.page == 6 {
-                local_filter::draw(self, &mut d);
+                ui_mox_filter::draw(self, &mut d);
                 self.draw_guide(&mut d);
             } else if self.page == 1 {
                 self.draw_reforge(&mut d);
@@ -1359,7 +1359,7 @@ impl Workshop {
         if let Some(s) = self.snap.as_ref().filter(|_| self.page != 5) {
             // 右上角：这一页消耗的材料（继承 融锻之心、重铸 武器重铸石、超限 这一类的超限锻造石；魇印 魇火数、咒痕 反转了几道，0 不标红）
             let (name, n, icon) = if self.page == 6 {
-                (self.t("结果", "Results"), local_filter::title_count(self), 0)
+                (self.t("结果", "Results"), ui_mox_filter::title_count(self), 0)
             } else if self.page == 1 {
                 (self.t("武器重铸石", "Weapon Reforge Stone"), s.rstones, s.rstone_icon)
             } else if self.page == 4 {
@@ -1842,7 +1842,7 @@ fn near(view: &[usize], top: usize, vis: usize, m: usize, sel: usize) -> Vec<usi
 
 /// 这一项属于哪个能滚的列表
 fn scroll_of(h: Hit) -> Option<Scroll> {
-    if let Some(sc) = local_filter::scroll_of(h) {
+    if let Some(sc) = ui_mox_filter::scroll_of(h) {
         return Some(sc);
     }
     Some(match h {
