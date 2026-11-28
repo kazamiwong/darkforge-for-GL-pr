@@ -106,14 +106,25 @@ pub const P_Y: u16 = 0x8000;
 /// 扳机（XInput 里是模拟量，lib.rs 按到一半以上算按下，借 XInput 没用的两位）
 pub const P_LT: u16 = 0x0400;
 pub const P_RT: u16 = 0x0800;
+/// 手柄左摇杆推到底：独立导航位，不和十字键的方向位混用
+pub const PN_UP: u16 = 0x0020;
+pub const PN_DOWN: u16 = 0x0040;
+pub const PN_LEFT: u16 = 0x0080;
+pub const PN_RIGHT: u16 = 0x0400;
 
 /// 这一帧的操作
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Act {
+    /// 方向键 / 手柄十字键：筛选页条件栏的数值 −/+
     pub up: bool,
     pub down: bool,
     pub left: bool,
     pub right: bool,
+    /// WASD / 手柄左摇杆：焦点和按钮选择，和方向键分通道
+    pub nav_up: bool,
+    pub nav_down: bool,
+    pub nav_left: bool,
+    pub nav_right: bool,
     pub lb: bool,
     pub rb: bool,
     pub a: bool,
@@ -833,6 +844,10 @@ impl Workshop {
             down: pressed & P_DOWN != 0 || k(Key::DownArrow),
             left: pressed & P_LEFT != 0 || k(Key::LeftArrow),
             right: pressed & P_RIGHT != 0 || k(Key::RightArrow),
+            nav_up: pressed & PN_UP != 0 || k(Key::W),
+            nav_down: pressed & PN_DOWN != 0 || k(Key::S),
+            nav_left: pressed & PN_LEFT != 0 || k(Key::A),
+            nav_right: pressed & PN_RIGHT != 0 || k(Key::D),
             lb: pressed & P_LB != 0 || once(Key::PageUp),
             rb: pressed & P_RB != 0 || once(Key::PageDown),
             a: pressed & P_A != 0 || once(Key::Enter) || once(Key::KeypadEnter) || once(Key::Space),
@@ -850,6 +865,19 @@ impl Workshop {
         if a != Act::default() {
             self.follow = true;
         }
+        // 非筛选页：WASD / 左摇杆仍按普通方向用，保持原来的手柄导航；
+        // 筛选页保持双通道，方向键管数值，导航键管焦点。
+        let a = if self.page == 6 {
+            a
+        } else {
+            Act {
+                up: a.up || a.nav_up,
+                down: a.down || a.nav_down,
+                left: a.left || a.nav_left,
+                right: a.right || a.nav_right,
+                ..a
+            }
+        };
         let data_busy = self.page == 6 && ui_mox_filter::data_busy(self);
         if self.waiting || data_busy || self.snap.is_none() {
             if a.b && !self.waiting {
@@ -1805,7 +1833,7 @@ const HOVER_SECS: f32 = 0.1;
 /// 确认框弹出后这么久才收「确定」
 const CONFIRM_GUARD: f32 = 0.3;
 /// 工坊用到的键盘键：开窗口时还按着就等全松开才收键盘（lib.rs）
-pub const KB_KEYS: [Key; 17] = [
+pub const KB_KEYS: [Key; 21] = [
     Key::Escape,
     Key::Backspace,
     Key::Enter,
@@ -1816,6 +1844,10 @@ pub const KB_KEYS: [Key; 17] = [
     Key::DownArrow,
     Key::LeftArrow,
     Key::RightArrow,
+    Key::W,
+    Key::A,
+    Key::S,
+    Key::D,
     Key::PageUp,
     Key::PageDown,
     Key::Q,

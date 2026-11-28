@@ -187,6 +187,8 @@ pub(super) struct FilterKey {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus {
+    /// 左栏上面 5 个按钮：同时生效 / 预览 / 排序 / 倒序 / 全清
+    Tool,
     Cond,
     Result,
     Act,
@@ -214,6 +216,8 @@ pub(crate) struct FilterState {
     asc: bool,
     sort_menu: Option<usize>,
     focus: Focus,
+    /// 左栏顶部 5 个按钮的选中项（0..5）
+    tool: usize,
     act: usize,
     pub(super) pending: Option<usize>,
     pub(super) confirm_t: f32,
@@ -455,8 +459,10 @@ impl Workshop {
             return;
         }
         if let Some(cur) = self.f.sort_menu {
-            if a.up { self.f.sort_menu = Some(cur.saturating_sub(1)); }
-            else if a.down { self.f.sort_menu = Some((cur + 1).min(F_CONDS + 2)); }
+            let up = a.up || a.nav_up;
+            let down = a.down || a.nav_down;
+            if up { self.f.sort_menu = Some(cur.saturating_sub(1)); }
+            else if down { self.f.sort_menu = Some((cur + 1).min(F_CONDS + 2)); }
             else if a.a { self.f.pick_sort(cur); }
             else if a.b { self.f.sort_menu = None; }
             return;
@@ -468,12 +474,30 @@ impl Workshop {
             return;
         }
         if a.filter { self.f.use_sel_as_sort(); return; }
+        // 方向键 / 十字键上下也能移动焦点；WASD / 左摇杆上下走同一套导航
+        let up = a.up || a.nav_up;
+        let down = a.down || a.nav_down;
         match self.f.focus {
+            Focus::Tool => {
+                if up { self.f.tool = if self.f.tool == 0 { 4 } else { self.f.tool - 1 }; }
+                if down { self.f.tool = (self.f.tool + 1) % 5; }
+                if a.nav_right { self.f.focus = Focus::Result; }
+                if a.b { self.f.focus = Focus::Cond; }
+                if a.a { self.tool_click(self.f.tool); }
+            }
             Focus::Cond => {
                 let csel = self.f.csel.min(F_CONDS - 1);
                 self.f.csel = csel;
-                if a.up { self.f.csel = self.f.csel.saturating_sub(1); }
-                if a.down { self.f.csel = (self.f.csel + 1).min(F_CONDS - 1); }
+                if up {
+                    if csel == 0 { self.f.focus = Focus::Tool; self.f.tool = 4; }
+                    else { self.f.csel -= 1; }
+                }
+                if down {
+                    if csel + 1 >= F_CONDS { self.f.focus = Focus::Result; }
+                    else { self.f.csel += 1; }
+                }
+                if a.nav_left { self.f.focus = Focus::Tool; self.f.tool = 4; }
+                if a.nav_right { self.f.focus = Focus::Result; }
                 let l = self.lang().min(1);
                 let max_idx = self.f.max_idx(csel, self.snap.as_ref(), l, &self.codex);
                 if a.left { self.f.bound = 0; self.f.step_clamped(self.f.csel, 0, -1, max_idx); }
@@ -506,20 +530,35 @@ impl Workshop {
             Focus::Result => {
                 let n = self.v_filter.len();
                 self.f.rsel = self.f.rsel.min(n.saturating_sub(1));
-                if a.up { self.f.rsel = self.f.rsel.saturating_sub(1); }
-                if a.down { self.f.rsel = (self.f.rsel + 1).min(n.saturating_sub(1)); }
-                if a.a || a.right { self.f.focus = Focus::Act; }
+                if up { self.f.rsel = self.f.rsel.saturating_sub(1); }
+                if down { self.f.rsel = (self.f.rsel + 1).min(n.saturating_sub(1)); }
+                if a.left || a.nav_left { self.f.focus = Focus::Cond; }
+                if a.right || a.nav_right || a.a { self.f.focus = Focus::Act; }
                 if a.b { self.f.focus = Focus::Cond; }
             }
             Focus::Act => {
-                // 1×6 纵排：上下就是上一项 / 下一项，左右也顺着走
-                if a.up { self.f.act = if self.f.act == 0 { 5 } else { self.f.act - 1 }; }
-                if a.down { self.f.act = (self.f.act + 1) % 6; }
+                // 1×6 纵排：方向键左右仍顺着走；WASD 的 A 用来离开动作区，D 顺着走到下一项
+                if up { self.f.act = if self.f.act == 0 { 5 } else { self.f.act - 1 }; }
+                if down { self.f.act = (self.f.act + 1) % 6; }
                 if a.left { self.f.act = if self.f.act == 0 { 5 } else { self.f.act - 1 }; }
                 if a.right { self.f.act = (self.f.act + 1) % 6; }
+                if a.nav_left { self.f.focus = Focus::Result; }
+                if a.nav_right { self.f.act = (self.f.act + 1) % 6; }
                 if a.a { self.filter_act_click(self.f.act); }
                 if a.b { self.f.focus = Focus::Result; }
             }
+        }
+    }
+
+    /// 左栏顶部 5 个按钮的统一执行入口
+    fn tool_click(&mut self, i: usize) {
+        match i.min(4) {
+            0 => self.f.toggle_and(),
+            1 => self.f.toggle_preview(),
+            2 => self.f.toggle_sort_menu(),
+            3 => self.f.toggle_order(),
+            4 => self.f.clear_all(),
+            _ => {}
         }
     }
 
@@ -530,6 +569,13 @@ impl Workshop {
         self.f.csel = i.min(F_CONDS - 1);
         self.f.bound = bound;
         self.f.step_clamped(i, bound, d, max_idx);
+    }
+
+    /// 鼠标点左栏顶部按钮：显式把焦点落在 Tool 区
+    pub(super) fn mouse_focus_tool(&mut self, i: usize) {
+        self.f.ensure();
+        self.f.tool = i.min(4);
+        self.f.focus = Focus::Tool;
     }
 
     /// 鼠标点条件行：显式把焦点落在条件区，避免沿用键盘留下的 Result / Act
@@ -556,6 +602,7 @@ impl Workshop {
     /// 筛选页底部「确认」的鼠标行为：不启停条件，只在结果 / 动作区推进或执行
     pub(super) fn mouse_guide_a(&mut self) {
         match self.f.focus {
+            Focus::Tool => self.tool_click(self.f.tool),
             Focus::Cond => {}
             Focus::Result => self.f.focus = Focus::Act,
             Focus::Act => self.filter_act_click(self.f.act),
@@ -660,13 +707,20 @@ impl Workshop {
         let bx = x + 12.0;
         let by = y + 8.0;
         let gap = 0.0; // 左侧按钮行间距比上一版再收窄 10px
+        let (tf0, tf1, tf2, tf3, tf4) = (
+            self.f.focus == Focus::Tool && self.f.tool == 0,
+            self.f.focus == Focus::Tool && self.f.tool == 1,
+            self.f.focus == Focus::Tool && self.f.tool == 2,
+            self.f.focus == Focus::Tool && self.f.tool == 3,
+            self.f.focus == Focus::Tool && self.f.tool == 4,
+        );
         let on = self.f.and;
         let label = if on { self.t("同时生效", "All together") } else { self.t("同时生效：关（任一）", "Any match") };
-        self.styled_btn(d, bx, by, bw, bh, label, on, false);
+        self.styled_btn(d, bx, by, bw, bh, label, on, tf0);
         self.hit(bx, by, bw, bh, Hit::FAnd);
         let py = by + bh + gap;
         let prev = self.t("预览：+5 满超限", "Preview: +5 max");
-        self.styled_btn(d, bx, py, bw, bh, prev, self.f.preview, false);
+        self.styled_btn(d, bx, py, bw, bh, prev, self.f.preview, tf1);
         self.hit(bx, py, bw, bh, Hit::FPreview);
         let (sx, sy, sw, sh) = (bx, py + bh + gap, bw, bh);
         let sort_name = if self.f.sort < F_CONDS { self.f.conds[self.f.sort].kind.label(l, codex) } else {
@@ -674,13 +728,14 @@ impl Workshop {
         };
         let line = format!("{}：{}", self.t("排序", "Sort"), sort_name);
         let ord = format!("{} {}", if self.f.asc { self.t("正序", "Asc") } else { self.t("倒序", "Desc") }, if self.f.asc { "↑" } else { "↓" });
-        self.styled_btn(d, sx, sy, sw, sh, &line, true, false);
+        self.styled_btn(d, sx, sy, sw, sh, &line, true, tf2);
         self.hit(sx, sy, sw - 100.0, sh, Hit::FSortBtn);
+        if tf3 { d.rect(sx + sw - 100.0, sy, 100.0, sh, GOLD, 0.25); }
         d.text_mid(sx + sw - 70.0, sy + sh / 2.0, 18.0, GOLD, 1.0, &ord);
         self.hit(sx + sw - 100.0, sy, 100.0, sh, Hit::FSortOrd);
         let cy = sy + bh + gap;
         let clear = self.t("全清", "Clear all");
-        self.styled_btn(d, bx, cy, bw, bh, clear, true, false);
+        self.styled_btn(d, bx, cy, bw, bh, clear, true, tf4);
         self.hit(bx, cy, bw, bh, Hit::FClearAll);
 
         let ly = cy + bh + 20.0;
@@ -971,16 +1026,16 @@ pub(super) fn mouse(w: &mut Workshop, hit: Option<Hit>) -> bool {
         Some(Hit::Ok) => { w.handle_filter(Act { a: true, ..Act::default() }); true }
         Some(Hit::Cancel) => { w.handle_filter(Act { b: true, ..Act::default() }); true }
         Some(Hit::Guide(k)) if k.a => { w.mouse_guide_a(); true }
-        Some(Hit::FAnd) => { w.f.toggle_and(); true }
-        Some(Hit::FPreview) => { w.f.toggle_preview(); true }
+        Some(Hit::FAnd) => { w.mouse_focus_tool(0); w.f.toggle_and(); true }
+        Some(Hit::FPreview) => { w.mouse_focus_tool(1); w.f.toggle_preview(); true }
         Some(Hit::FCond(i)) => { w.mouse_focus_cond(i); true }
         Some(Hit::FEnable(i)) => { w.mouse_focus_cond(i); w.f.toggle_enable(i); true }
         Some(Hit::FStep(i, b, d)) => { w.mouse_focus_cond(i); w.filter_step(i, b, d); true }
         Some(Hit::FCmp(i)) => { w.mouse_focus_cond(i); w.f.toggle_cmp(i); true }
         Some(Hit::FClear(i)) => { w.mouse_focus_cond(i); w.f.clear_one(i); true }
-        Some(Hit::FClearAll) => { w.f.clear_all(); true }
-        Some(Hit::FSortBtn) => { w.f.toggle_sort_menu(); true }
-        Some(Hit::FSortOrd) => { w.f.toggle_order(); true }
+        Some(Hit::FClearAll) => { w.mouse_focus_tool(4); w.f.clear_all(); true }
+        Some(Hit::FSortBtn) => { w.mouse_focus_tool(2); w.f.toggle_sort_menu(); true }
+        Some(Hit::FSortOrd) => { w.mouse_focus_tool(3); w.f.toggle_order(); true }
         Some(Hit::FSortRow(i)) => { w.f.pick_sort(i); true }
         Some(Hit::FAct(i)) => { w.mouse_act_click(i); true }
         Some(Hit::FResult(i)) => { w.mouse_result_click(i); true }
@@ -1381,5 +1436,103 @@ mod tests {
         w.handle_filter(Act { a: true, ..Act::default() });
         assert!(matches!(w.reqs.as_slice(), [Req::DiscardSet { ids, mark: true }] if ids.len() == 2));
         assert!(w.waiting, "确定后发请求并进入处理中");
+    }
+
+    #[test]
+    fn nav_up_down_walk_tool_buttons_and_wrap() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.f.focus = Focus::Tool;
+        w.f.tool = 0;
+        w.handle_filter(Act { nav_up: true, ..Act::default() });
+        assert_eq!(w.f.tool, 4, "第一条按钮往上应到最后一条");
+        w.handle_filter(Act { nav_down: true, ..Act::default() });
+        assert_eq!(w.f.tool, 0, "最后一条按钮往下应回到第一条");
+    }
+
+    #[test]
+    fn nav_left_right_switch_focus_without_changing_condition_value() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        let i = Kind::PhysB as usize;
+        w.f.focus = Focus::Cond;
+        w.f.csel = i;
+        let before = w.f.conds[i].clone();
+        w.handle_filter(Act { nav_left: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Tool);
+        assert_eq!(w.f.tool, 4);
+        assert_eq!(w.f.conds[i], before, "WASD 的左右不应改条件数值");
+        w.handle_filter(Act { nav_right: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Result);
+        w.handle_filter(Act { nav_left: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Cond);
+    }
+
+    #[test]
+    fn arrow_left_right_still_change_condition_value() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        let i = Kind::PhysB as usize;
+        w.f.focus = Focus::Cond;
+        w.f.csel = i;
+        let before = w.f.conds[i].num;
+        w.handle_filter(Act { right: true, ..Act::default() });
+        assert_ne!(w.f.conds[i].num, before, "方向键右仍是条件数值 +");
+        assert_eq!(w.f.focus, Focus::Cond, "方向键左右不能切走焦点");
+    }
+
+    #[test]
+    fn cond_edges_enter_tool_and_result() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.f.focus = Focus::Cond;
+        w.f.csel = 0;
+        w.handle_filter(Act { nav_up: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Tool);
+        assert_eq!(w.f.tool, 4);
+        w.f.focus = Focus::Cond;
+        w.f.csel = F_CONDS - 1;
+        w.handle_filter(Act { nav_down: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Result);
+    }
+
+    #[test]
+    fn act_nav_left_returns_result_and_confirm_executes() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.refresh_views();
+        w.f.focus = Focus::Act;
+        w.f.act = 3;
+        w.handle_filter(Act { nav_left: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Result);
+        w.f.focus = Focus::Act;
+        w.f.act = 3;
+        w.f.rsel = 1;
+        w.handle_filter(Act { nav_right: true, ..Act::default() });
+        assert_eq!(w.f.act, 4, "WASD 的右在动作区顺着走到下一项");
+    }
+
+    #[test]
+    fn tool_confirm_executes_selected_button() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.f.focus = Focus::Tool;
+        w.f.tool = 0;
+        let before = w.f.and;
+        w.handle_filter(Act { a: true, ..Act::default() });
+        assert_ne!(w.f.and, before, "确认应执行当前顶部按钮");
+        assert_eq!(w.f.focus, Focus::Tool, "执行后仍留在 Tool 区");
     }
 }

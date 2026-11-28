@@ -27,7 +27,7 @@ use hudhook::hooks::dx12::ImguiDx12Hooks;
 use hudhook::imgui::{self, Ui};
 use hudhook::windows::core::BOOL;
 use hudhook::{ImguiRenderLoop, MessageFilter, RenderContext};
-use ui::{Img, P_DOWN, P_LEFT, P_RIGHT, P_UP, Tex, Workshop};
+use ui::{Img, P_DOWN, P_LEFT, P_RIGHT, P_UP, PN_DOWN, PN_LEFT, PN_RIGHT, PN_UP, Tex, Workshop};
 
 const STICK: i16 = 16000;
 const REPEAT_DELAY: Duration = Duration::from_millis(350);
@@ -207,16 +207,16 @@ fn pad_buttons() -> u16 {
     let Some(s) = hooks::read_pad() else { return 0 };
     let mut b = s.buttons;
     if s.ly > STICK {
-        b |= P_UP;
+        b |= PN_UP;
     }
     if s.ly < -STICK {
-        b |= P_DOWN;
+        b |= PN_DOWN;
     }
     if s.lx < -STICK {
-        b |= P_LEFT;
+        b |= PN_LEFT;
     }
     if s.lx > STICK {
-        b |= P_RIGHT;
+        b |= PN_RIGHT;
     }
     if s.lt > 100 {
         b |= ui::P_LT;
@@ -409,7 +409,7 @@ impl App {
     fn pad_pressed(&mut self) -> u16 {
         let now = pad_buttons();
         let pressed = now & !self.pad_prev;
-        let dirs = P_UP | P_DOWN | P_LEFT | P_RIGHT;
+        let dirs = P_UP | P_DOWN | P_LEFT | P_RIGHT | PN_UP | PN_DOWN | PN_LEFT | PN_RIGHT;
         let held = now & dirs;
         let mut rep = 0;
         if held != 0 && held == self.pad_prev & dirs {
@@ -542,9 +542,8 @@ impl ImguiRenderLoop for App {
         }
         // 刚关窗口：手柄、键、鼠标都松开了才放行游戏输入（最多等 RELEASE_MAX，防止漏了松开的消息一直挡着）
         if self.release_wait && !self.open {
-            use hudhook::imgui::{Key, MouseButton};
-            let keys = [Key::Escape, Key::Backspace, Key::Enter, Key::KeypadEnter, Key::Space, Key::Tab, Key::UpArrow, Key::DownArrow, Key::LeftArrow, Key::RightArrow];
-            let held = pad_buttons() != 0 || keys.iter().any(|&k| ui.is_key_down(k)) || [MouseButton::Left, MouseButton::Right].iter().any(|&b| ui.is_mouse_down(b));
+            use hudhook::imgui::MouseButton;
+            let held = pad_buttons() != 0 || ui::KB_KEYS.iter().any(|&k| ui.is_key_down(k)) || [MouseButton::Left, MouseButton::Right].iter().any(|&b| ui.is_mouse_down(b));
             if !held || self.closed_at.elapsed() > RELEASE_MAX {
                 self.release_wait = false;
             }
