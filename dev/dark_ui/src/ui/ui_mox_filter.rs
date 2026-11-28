@@ -223,6 +223,9 @@ pub(crate) struct FilterState {
     pub(super) pending: Option<usize>,
     pub(super) confirm_t: f32,
     pub(super) metrics_asked: bool,
+    /// 玩家是否按过「开始筛选」。每次打开装备工坊随 FilterState::default 重置；
+    /// 同一工坊会话里换快照不清，避免误切到筛选页就自动算全部武器。
+    pub(super) metrics_confirmed: bool,
 }
 
 impl FilterState {
@@ -242,6 +245,9 @@ impl FilterState {
         crate::dlog(&format!("筛选：同时生效 {}", if self.and { "开" } else { "关（任一）" }));
     }
     pub(super) fn toggle_preview(&mut self) { self.preview = !self.preview; }
+
+    /// 玩家按「开始筛选」：允许数值批发起；同一工坊会话只认一次。
+    pub(super) fn confirm_metrics(&mut self) { self.metrics_confirmed = true; }
 
     /// 物理基础条件的专属日志；放在状态修改函数里，鼠标和键盘 / 手柄都能记到。
     fn log_phys(&self, i: usize, action: &str) {
@@ -508,28 +514,42 @@ impl Workshop {
         let down = a.down || a.nav_down;
         match self.f.focus {
             Focus::Tool => {
+                // 视觉顺序：5 开始筛选 / 1 预览 / 2 排序 + 3 倒序 / 0 同时生效 + 4 全清
                 if up {
                     self.f.tool = match self.f.tool {
-                        0 => 4,
-                        4 => 2, // 全清上面是排序（倒序是排序右边的子按钮）
-                        x => x - 1,
+                        1 => 5,
+                        2 | 3 => 1,
+                        0 | 4 => 2,
+                        _ => 5,
                     };
                 }
                 if down {
                     match self.f.tool {
-                        4 => self.f.focus = Focus::Cond, // 全清下面是筛选单项
-                        2 => self.f.tool = 4,            // 排序下面跳过倒序，到全清
-                        x => self.f.tool = (x + 1).min(4),
+                        5 => self.f.tool = 1,
+                        1 => self.f.tool = 2,
+                        2 => self.f.tool = 0,
+                        3 => self.f.tool = 4,
+                        0 | 4 => self.f.focus = Focus::Cond,
+                        _ => self.f.tool = 5,
                     }
                 }
                 if self.f.focus != Focus::Tool {
                     return;
                 }
                 if a.nav_right {
-                    if self.f.tool == 2 { self.f.tool = 3; } // 排序右边是倒序
-                    else { self.f.focus = Focus::Result; }
+                    match self.f.tool {
+                        2 => self.f.tool = 3, // 排序右边是倒序
+                        0 => self.f.tool = 4, // 同时生效右边是全清
+                        _ => self.f.focus = Focus::Result,
+                    }
                 }
-                if a.nav_left && self.f.tool == 3 { self.f.tool = 2; }
+                if a.nav_left {
+                    match self.f.tool {
+                        3 => self.f.tool = 2,
+                        4 => self.f.tool = 0,
+                        _ => {}
+                    }
+                }
                 if a.b { self.f.focus = Focus::Cond; }
                 if a.a { self.tool_click(self.f.tool); }
             }
@@ -537,14 +557,14 @@ impl Workshop {
                 let csel = self.f.csel.min(F_CONDS - 1);
                 self.f.csel = csel;
                 if up {
-                    if csel == 0 { self.f.focus = Focus::Tool; self.f.tool = 4; }
+                    if csel == 0 { self.f.focus = Focus::Tool; self.f.tool = 0; }
                     else { self.f.csel -= 1; }
                 }
                 if down {
                     if csel + 1 >= F_CONDS { self.f.focus = Focus::Result; }
                     else { self.f.csel += 1; }
                 }
-                if a.nav_left { self.f.focus = Focus::Tool; self.f.tool = 4; }
+                if a.nav_left { self.f.focus = Focus::Tool; self.f.tool = 0; }
                 if a.nav_right { self.f.focus = Focus::Result; }
                 let l = self.lang().min(1);
                 let max_idx = self.f.max_idx(csel, self.snap.as_ref(), l, &self.codex);
@@ -598,14 +618,15 @@ impl Workshop {
         }
     }
 
-    /// 左栏顶部 5 个按钮的统一执行入口
+    /// 左栏顶部按钮的统一执行入口：5 开始筛选 / 1 预览 / 2 排序 / 3 倒序 / 0 同时生效 / 4 全清
     fn tool_click(&mut self, i: usize) {
-        match i.min(4) {
+        match i.min(5) {
             0 => self.f.toggle_and(),
             1 => self.f.toggle_preview(),
             2 => self.f.toggle_sort_menu(),
             3 => self.f.toggle_order(),
             4 => self.f.clear_all(),
+            5 => self.f.confirm_metrics(),
             _ => {}
         }
     }
@@ -622,7 +643,7 @@ impl Workshop {
     /// 鼠标点左栏顶部按钮：显式把焦点落在 Tool 区
     pub(super) fn mouse_focus_tool(&mut self, i: usize) {
         self.f.ensure();
-        self.f.tool = i.min(4);
+        self.f.tool = i.min(5);
         self.f.focus = Focus::Tool;
     }
 
@@ -755,17 +776,20 @@ impl Workshop {
         let bx = x + 12.0;
         let by = y + 8.0;
         let gap = 0.0; // 左侧按钮行间距比上一版再收窄 10px
-        let (tf0, tf1, tf2, tf3, tf4) = (
+        let (tf0, tf1, tf2, tf3, tf4, tf5) = (
             self.f.focus == Focus::Tool && self.f.tool == 0,
             self.f.focus == Focus::Tool && self.f.tool == 1,
             self.f.focus == Focus::Tool && self.f.tool == 2,
             self.f.focus == Focus::Tool && self.f.tool == 3,
             self.f.focus == Focus::Tool && self.f.tool == 4,
+            self.f.focus == Focus::Tool && self.f.tool == 5,
         );
-        let on = self.f.and;
-        let label = if on { self.t("同时生效", "All together") } else { self.t("同时生效：关（任一）", "Any match") };
-        self.styled_btn(d, bx, by, bw, bh, label, on, tf0);
-        self.hit(bx, by, bw, bh, Hit::FAnd);
+        let calc = if !self.f.metrics_confirmed { self.t("开始筛选", "Start filtering") }
+            else if s.is_some_and(|s| !s.metrics_done) { self.t("计算中……", "Calculating…") }
+            else { self.t("已计算", "Calculated") };
+        let calc_on = !self.f.metrics_confirmed || !s.is_some_and(|s| s.metrics_done);
+        self.styled_btn(d, bx, by, bw, bh, calc, calc_on, tf5);
+        self.hit(bx, by, bw, bh, Hit::FCalc);
         let py = by + bh + gap;
         let prev = self.t("预览：+5 满超限", "Preview: +5 max");
         self.styled_btn(d, bx, py, bw, bh, prev, self.f.preview, tf1);
@@ -782,9 +806,14 @@ impl Workshop {
         d.text_mid(sx + sw - 70.0, sy + sh / 2.0, 18.0, GOLD, 1.0, &ord);
         self.hit(sx + sw - 100.0, sy, 100.0, sh, Hit::FSortOrd);
         let cy = sy + bh + gap;
+        let half = (bw - 8.0) / 2.0;
+        let on = self.f.and;
+        let and_label = if on { self.t("同时生效", "All") } else { self.t("任一生效", "Any") };
+        self.styled_btn(d, bx, cy, half, bh, and_label, on, tf0);
+        self.hit(bx, cy, half, bh, Hit::FAnd);
         let clear = self.t("全清", "Clear all");
-        self.styled_btn(d, bx, cy, bw, bh, clear, true, tf4);
-        self.hit(bx, cy, bw, bh, Hit::FClearAll);
+        self.styled_btn(d, bx + half + 8.0, cy, half, bh, clear, true, tf4);
+        self.hit(bx + half + 8.0, cy, half, bh, Hit::FClearAll);
 
         let ly = cy + bh + 20.0;
         d.sprite("MENU_Line_01", x, ly - 8.0, w, 3.0, 0.8);
@@ -865,7 +894,9 @@ impl Workshop {
         let top = self.f.top.min(n.saturating_sub(vis));
         self.hit(x, ly, w, rh * vis as f32, Hit::Area(Scroll::FResult));
         if n == 0 {
-            let msg = if s.is_some_and(|s| !s.metrics_done) { self.t("正在计算武器数值……", "Calculating weapon values…") } else { self.t("没有符合条件的武器", "No armament matches") };
+            let msg = if !self.f.metrics_confirmed { self.t("按「开始筛选」计算全部武器数值", "Press Start filtering to calculate all weapons") }
+                else if s.is_some_and(|s| !s.metrics_done) { self.t("正在计算武器数值……", "Calculating weapon values…") }
+                else { self.t("没有符合条件的武器", "No armament matches") };
             d.wrapped(x + 20.0, ly + 20.0, w - 40.0, 22.0, DIM, 1.0, msg);
         }
         for i in top..(top + vis).min(n) {
@@ -1002,6 +1033,7 @@ impl Workshop {
 // ---------------------------------------------------------------------------
 
 pub(super) fn on_new_snap(w: &mut Workshop) {
+    // 只清请求标记；手动确认按「打开装备工坊」算，同一会话换快照不再要求点按钮。
     w.f.metrics_asked = false;
 }
 
@@ -1014,11 +1046,10 @@ pub(super) fn data_busy(w: &Workshop) -> bool {
 }
 
 pub(super) fn request_metrics(w: &mut Workshop) {
-    if !w.f.metrics_asked {
-        w.f.metrics_asked = true;
-        w.reqs.push(Req::Want("m\n".to_string()));
-        w.loading = 30;
-    }
+    if !w.f.metrics_confirmed || w.f.metrics_asked { return; }
+    w.f.metrics_asked = true;
+    w.reqs.push(Req::Want("m\n".to_string()));
+    w.loading = 30;
 }
 
 pub(super) fn asks(w: &Workshop, s: &Snap) -> Vec<Ask> {
@@ -1067,7 +1098,7 @@ pub(super) fn scroll_of(h: Hit) -> Option<Scroll> {
 pub(super) fn is_button_hit(h: Hit) -> bool {
     matches!(
         h,
-        Hit::FAnd | Hit::FPreview | Hit::FEnable(_) | Hit::FStep(..) | Hit::FCmp(_) | Hit::FClear(_)
+        Hit::FCalc | Hit::FAnd | Hit::FPreview | Hit::FEnable(_) | Hit::FStep(..) | Hit::FCmp(_) | Hit::FClear(_)
             | Hit::FClearAll | Hit::FSortBtn | Hit::FSortOrd | Hit::FSortRow(_) | Hit::FAct(_)
     )
 }
@@ -1078,6 +1109,7 @@ pub(super) fn mouse(w: &mut Workshop, hit: Option<Hit>) -> bool {
         Some(Hit::Ok) => { w.handle_filter(Act { a: true, ..Act::default() }); true }
         Some(Hit::Cancel) => { w.handle_filter(Act { b: true, ..Act::default() }); true }
         Some(Hit::Guide(k)) if k.a => { w.mouse_guide_a(); true }
+        Some(Hit::FCalc) => { w.mouse_focus_tool(5); w.f.confirm_metrics(); true }
         Some(Hit::FAnd) => { w.mouse_focus_tool(0); w.f.toggle_and(); true }
         Some(Hit::FPreview) => { w.mouse_focus_tool(1); w.f.toggle_preview(); true }
         Some(Hit::FCond(i)) => { w.mouse_focus_cond(i); true }
@@ -1505,13 +1537,17 @@ mod tests {
         w.handle_filter(Act { nav_left: true, ..Act::default() });
         assert_eq!(w.f.tool, 2, "倒序左边回到排序");
         w.handle_filter(Act { nav_down: true, ..Act::default() });
-        assert_eq!(w.f.tool, 4, "排序下面是全清");
+        assert_eq!(w.f.tool, 0, "排序下面是同时生效");
+        w.handle_filter(Act { nav_right: true, ..Act::default() });
+        assert_eq!(w.f.tool, 4, "同时生效右边是全清");
         w.handle_filter(Act { nav_down: true, ..Act::default() });
-        assert_eq!(w.f.focus, Focus::Cond, "全清下面是筛选单项");
+        assert_eq!(w.f.focus, Focus::Cond, "底行下面是筛选单项");
         w.f.focus = Focus::Tool;
-        w.f.tool = 0;
+        w.f.tool = 5;
         w.handle_filter(Act { nav_up: true, ..Act::default() });
-        assert_eq!(w.f.tool, 4, "最上面往上绕到全清");
+        assert_eq!(w.f.tool, 5, "开始筛选在最上面，再往上不动");
+        w.handle_filter(Act { nav_down: true, ..Act::default() });
+        assert_eq!(w.f.tool, 1, "开始筛选下面是预览");
     }
 
     #[test]
@@ -1526,8 +1562,11 @@ mod tests {
         let before = w.f.conds[i].clone();
         w.handle_filter(Act { nav_left: true, ..Act::default() });
         assert_eq!(w.f.focus, Focus::Tool);
-        assert_eq!(w.f.tool, 4);
+        assert_eq!(w.f.tool, 0);
         assert_eq!(w.f.conds[i], before, "WASD 的左右不应改条件数值");
+        w.handle_filter(Act { nav_right: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Tool);
+        assert_eq!(w.f.tool, 4, "同时生效右边是全清");
         w.handle_filter(Act { nav_right: true, ..Act::default() });
         assert_eq!(w.f.focus, Focus::Result);
         w.handle_filter(Act { nav_left: true, ..Act::default() });
@@ -1559,7 +1598,7 @@ mod tests {
         w.f.csel = 0;
         w.handle_filter(Act { nav_up: true, ..Act::default() });
         assert_eq!(w.f.focus, Focus::Tool);
-        assert_eq!(w.f.tool, 4);
+        assert_eq!(w.f.tool, 0);
         w.f.focus = Focus::Cond;
         w.f.csel = F_CONDS - 1;
         w.handle_filter(Act { nav_down: true, ..Act::default() });
@@ -1691,5 +1730,42 @@ mod tests {
         assert_eq!(F_CONDS, 31, "删除致命一击后应为 31 个条件");
         let labels: Vec<String> = w.f.conds.iter().map(|c| c.kind.label(0, &w.codex)).collect();
         assert!(!labels.iter().any(|x| x == "致命一击"), "单项筛选不应再出现致命一击");
+    }
+
+    #[test]
+    fn metrics_request_requires_manual_confirm() {
+        let mut w = Workshop::default();
+        w.page = 6;
+        w.f.ensure();
+        request_metrics(&mut w);
+        assert!(w.reqs.is_empty(), "未点开始筛选不能请求全量数值");
+        w.f.confirm_metrics();
+        request_metrics(&mut w);
+        assert_eq!(w.reqs.len(), 1, "确认后只发一次数值批请求");
+        assert!(matches!(&w.reqs[0], Req::Want(t) if t == "m\n"));
+        request_metrics(&mut w);
+        assert_eq!(w.reqs.len(), 1, "重复调用不能再发请求");
+    }
+
+    #[test]
+    fn reset_rearms_manual_confirm_but_new_snap_does_not() {
+        let mut w = Workshop::default();
+        w.f.metrics_confirmed = true;
+        w.set_snap(snap());
+        assert!(w.f.metrics_confirmed, "同一工坊会话换快照不重新要求确认");
+        assert!(!w.f.metrics_asked, "换快照仍要重新拿数值");
+        w.reset();
+        assert!(!w.f.metrics_confirmed, "重新打开工坊要重新确认");
+    }
+
+    #[test]
+    fn calc_button_confirms_metrics() {
+        let mut w = Workshop::default();
+        w.page = 6;
+        w.f.ensure();
+        assert!(mouse(&mut w, Some(Hit::FCalc)));
+        assert!(w.f.metrics_confirmed, "点开始筛选后允许计算");
+        assert_eq!(w.f.tool, 5);
+        assert_eq!(w.f.focus, Focus::Tool);
     }
 }

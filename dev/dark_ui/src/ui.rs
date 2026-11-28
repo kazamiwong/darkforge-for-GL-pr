@@ -238,6 +238,7 @@ enum Hit {
     Forge,
     QuickForge,
     /// 筛选页
+    FCalc,
     FAnd,
     FPreview,
     FCond(usize),
