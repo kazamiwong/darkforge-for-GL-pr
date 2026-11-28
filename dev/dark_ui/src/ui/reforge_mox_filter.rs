@@ -62,6 +62,13 @@ pub(super) fn draw_wdetail_at(w: &mut Workshop, d: &mut Draw, wp: &Wpn, x: f32, 
     let mut by = y + 96.0;
     w.section(d, bx, by, cw, w.t("能力加成", "Attribute Scaling"));
     by += 40.0;
+    // 每把武器的超限上限不同，单独占一行显示相对原上限的百分比（不带 %）
+    let pct = wp.ocap.iter().flatten().next().map_or(0.0, |c| {
+        if c[2] > 0.0 { (c[3] / c[2] - 1.0) * 100.0 } else { 0.0 }
+    });
+    let pv = if pct.abs() >= 0.5 { format!("{:.0}", pct.round()) } else { "-".to_string() };
+    row(d, bx, by, w.t("超限", "Overlimit"), &pv, if pct > 0.0 { [240, 200, 80] } else { DIM });
+    by += 30.0;
     let caps = cap.unwrap_or([0.0; 5]);
     for s in 0..5 {
         let c = caps[s];
