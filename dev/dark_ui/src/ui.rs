@@ -1721,7 +1721,7 @@ impl Workshop {
             3 => self.t("取下", "Remove"),
             4 => "",
             5 => self.t("类别", "Category"),
-            6 => self.t("条件", "Condition"),
+            6 => "",
             _ => self.t("部位", "Slot filter"),
         };
         if !x_label.is_empty() {

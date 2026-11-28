@@ -4,7 +4,7 @@ use super::reforge::{wtype_name, ELEM, STAT};
 use super::*;
 
 /// 可指定位置和宽度的武器详情（筛选页用）。
-pub(super) fn draw_wdetail_at(w: &mut Workshop, d: &mut Draw, wp: &Wpn, x: f32, width: f32) {
+pub(super) fn draw_wdetail_at(w: &mut Workshop, d: &mut Draw, wp: &Wpn, x: f32, width: f32, preview: bool) {
     let y = 150.0;
     d.sprite("MENU_FL_MenuBase", x - 16.0, y - 8.0, width + 32.0, 830.0, 0.9);
     let l = w.lang();
@@ -27,7 +27,12 @@ pub(super) fn draw_wdetail_at(w: &mut Workshop, d: &mut Draw, wp: &Wpn, x: f32, 
         d.text(x + cw - 12.0 - vw, y, 21.0, col, 1.0, val);
     };
     let mut ay = y + 96.0;
-    w.section(d, ax, ay, cw, w.t("攻击力", "Attack Power"));
+    let atk_title = w.t("攻击力", "Attack Power");
+    w.section(d, ax, ay, cw, atk_title);
+    if preview {
+        let tx = ax + 4.0 + d.width(atk_title, 22.0) + 5.0;
+        d.text(tx, ay, 16.0, GOLD, 1.0, w.t("预览：+5 满超限", "Preview: +5, max overlimit"));
+    }
     ay += 40.0;
     for e in 0..5 {
         let (b, bonus) = wp.atk[e];

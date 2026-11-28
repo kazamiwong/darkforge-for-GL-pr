@@ -543,7 +543,6 @@ impl Workshop {
                         }
                     }
                 }
-                if a.x { self.f.clear_one(self.f.csel); }
                 if a.y { self.f.clear_all(); }
             }
             Focus::Result => {
@@ -818,14 +817,10 @@ impl Workshop {
             self.hit(x + 22.0, ry, w - 150.0, F_ROWS, Hit::FCond(i));
         }
         self.bar(d, Scroll::FCond, x + w + 8.0, ly, F_ROWS * F_VIS as f32, top, F_VIS, F_CONDS);
-        let hint = if self.f.conds.get(self.f.csel).is_some_and(|c| c.kind == Kind::Spec) {
-            self.t("A 启停，± 词条，X 清除", "A / ± / X")
-        } else {
-            self.t("A 选项，X 清除，Y 全清，LB/RB 左右值", "A/X/Y, LB/RB bounds")
-        };
-        let tip = format!("{} / {}  ·  {}", self.t("数值", "values"), n, hint);
         let ty = ly + F_ROWS * F_VIS as f32 + 10.0;
-        d.text_clip(x, ty, w, 15.0, DIM, 1.0, &tip);
+        d.text_clip(x, ty, w, 15.0, DIM, 1.0, &format!("{}/{}", self.t("武器数量", "Weapons"), n));
+        d.text_clip(x, ty + 18.0, w, 15.0, DIM, 1.0, self.t("A确认,摇杆切换选择按钮,十字键切换筛选", "A confirm, stick: buttons, D-pad: filters"));
+        d.text_clip(x, ty + 36.0, w, 15.0, DIM, 1.0, self.t("Enter确认,wasd切换按钮,↑↓切换筛选条目,←→切换筛选项目", "Enter confirm, WASD: buttons, ↑↓: rows, ←→: values"));
     }
 
     fn draw_filter_result(&mut self, d: &mut Draw, s: Option<&Snap>, l: usize) {
@@ -879,10 +874,7 @@ impl Workshop {
                 shown.weight = m.p_weight;
             }
         }
-        self.draw_wdetail_at(d, &shown, x, w);
-        if self.f.preview {
-            d.text(x + 20.0, y + 132.0, 19.0, GOLD, 1.0, self.t("预览：+5 满超限", "Preview: +5, max overlimit"));
-        }
+        self.draw_wdetail_at(d, &shown, x, w, self.f.preview);
     }
 
     /// 最右侧空出来的区域：六个功能按钮从上往下 1×6 排，宽度收窄
