@@ -1,6 +1,8 @@
 //! 和 dark_core 的接口（它导出的 dr_ws_*，见 dark_core 的 gear\workshop.rs）：找函数、取快照 / 结果 / 重铸范围、解析
 use std::collections::{HashMap, HashSet};
 
+use crate::data_mox_filter;
+
 use hudhook::windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use hudhook::windows::core::s;
 
@@ -370,7 +372,7 @@ pub struct Snap {
     /// (来源, 第 k 条) → 提取成护符：能不能、护符图标、护符名字 / 原因
     pub tal: HashMap<(u32, usize), Tal>,
     pub weapons: Vec<Wpn>,
-    wpos: HashMap<u32, usize>,
+    pub(super) wpos: HashMap<u32, usize>,
     /// 超限锻造石（武器, 防具）和图标；各件生成防具的超限数据（按配方序号）
     pub ostones: [u32; 2],
     pub ostone_icon: [u16; 2],
@@ -514,6 +516,9 @@ impl Snap {
             let icon = |i: usize| n(i).clamp(0, u16::MAX as i64) as u16;
             let wpn = |d: &Snap| -> Option<usize> { d.wpos.get(&(n(1) as u32)).copied() };
             let keys = |i: usize| -> Vec<String> { f.get(i).filter(|x| **x != "-").map(|x| x.split(',').map(String::from).collect()).unwrap_or_default() };
+            if data_mox_filter::merge_line(d, &f) {
+                continue;
+            }
             match f[0] {
                 "lang" => d.lang = n(1).clamp(0, 1) as usize,
                 "stones" => d.stones = n(1).max(0) as u32,
@@ -577,14 +582,6 @@ impl Snap {
                     }
                 }
                 "mdone" => d.metrics_done = true,
-                "wd" if f.len() >= 3 => {
-                    // 弃置只改标记（不改武器数据）：按配方序号找到那把，局部更新
-                    if let Some(i) = wpn(d) { d.weapons[i].discard = n(2) != 0; }
-                }
-                "wl" if f.len() >= 3 => {
-                    // 锁定也只改标记；dark_core 在锁定时若顺带清弃置，会另发 wd 行
-                    if let Some(i) = wpn(d) { d.weapons[i].locked = n(2) != 0; }
-                }
                 "sa" if f.len() >= 3 => _ = d.search.insert((0, n(1) as u32), s(2).to_lowercase()),
                 "sw" if f.len() >= 3 => _ = d.search.insert((1, n(1) as u32), s(2).to_lowercase()),
                 "sdone" => d.search_done = true,
@@ -766,28 +763,4 @@ mod tests {
         assert!(!s.weapons[0].discard);
     }
 
-    #[test]
-    fn lock_increment_updates_only_target() {
-        let mut s = Snap::parse("w\t7\t3\t0\t0\t0\t1\t5\t-\t0\t12\nw\t8\t3\t0\t0\t0\t1\t5\t-\t0\t13\n");
-        s.merge("wl\t7\t1\nwd\t7\t0\n");
-        assert!(s.weapons[0].locked, "wl 应该只改目标武器的锁定标记");
-        assert!(!s.weapons[0].discard, "wd 0 应该清掉目标武器的弃置标记");
-        assert!(!s.weapons[1].locked && !s.weapons[1].discard, "其它武器不能被动到");
-    }
-
-    #[test]
-    fn weapon_slot_and_metrics_are_parsed() {
-        let s = Snap::parse("w\t7\t3\t0\t0\t1\t0\t5\t-\t1\t12\nm\t7\t12\t5\t100,10,0,0,0\t20,0,0,0,0\t110\t1,2,3,4,5\t6\t40.5\t0,0,0,0,0\t150,20,0,0,0\t30,0,0,0,0\t120\t1,2,3,4,5\t7\t42.0\t0,0,0,0,0\t1\t4\tstaff,seal\nms\t7\t350.0\t420.0\nmdone\n");
-        assert_eq!(s.weapons[0].slot, 12);
-        let m = &s.metrics[&7];
-        assert_eq!(m.level, 5);
-        assert_eq!(m.base[0], 100.0);
-        assert_eq!(m.p_base[0], 150.0);
-        assert_eq!(m.cap[0], 0.0);
-        assert_eq!(m.status, 4);
-        assert_eq!(m.res, vec!["staff", "seal"]);
-        assert_eq!(m.spell, 350.0);
-        assert_eq!(m.p_spell, 420.0);
-        assert!(s.metrics_done);
-    }
 }
