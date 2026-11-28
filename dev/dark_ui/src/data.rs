@@ -12,10 +12,9 @@ use hudhook::windows::core::s;
 /// 8 = 去掉提示 get(3)（改成原版闪烁提示，dark_core 的 notes.rs）；9 = 「超限」页防具词条升级（dr_ws_affix、快照 aup）；
 /// 12 = 快照只有索引，明细按需要来（dr_ws_want、get(3)）；13 = 索引带获得顺序和词条键，want 加 s（搜索文字）；
 /// 14 = 「超限」页武器栏的弃置按钮（dr_ws_discard，快照 w 行末尾多一列弃置 0|1）；
-/// 15 = 「筛选」页（want 加 m 数值批处理、w 行末尾多一列背包格位、dr_ws_discard_set / dr_ws_lock(_set)）；
-/// 16 = 筛选数值新增 ms 行（法术强度：当前 / 预览）；17 = 弃置只回增量 wd 行，不再为弃置重建快照；
-/// 18 = 锁定只回增量 wl 行（锁定时清掉的弃置也用 wd 行），不再为锁定重建快照
-pub const API: u32 = 18;
+/// 15 = 本次本地筛选页功能（want 加 m 数值批处理、w 行末尾多一列背包格位、dr_ws_discard_set / dr_ws_lock(_set)、
+///      ms 行、wd / wl 增量等），本批次直到全部完成前不再升版本号
+pub const API: u32 = 15;
 
 #[derive(Clone, Copy)]
 pub struct Api {
