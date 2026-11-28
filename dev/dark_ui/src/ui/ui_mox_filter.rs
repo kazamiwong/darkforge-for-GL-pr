@@ -351,7 +351,7 @@ impl FilterState {
             Kind::Guard => (0..5).map(|e| if preview { m.p_guard[e] } else { m.guard[e] }).fold(0.0, f32::max),
             Kind::Boost => (if preview { m.p_boost } else { m.boost }) as f32,
             Kind::Rarity => w.rar as f32,
-            Kind::Overlimit => crate::data_mox_filter::overlimit_pct(w),
+            Kind::Overlimit => crate::data_mox_filter::overlimit_pct(w).round(),
             _ => 0.0,
         }
     }
@@ -786,6 +786,8 @@ impl Workshop {
                     } else {
                         b
                     }
+                } else if c.kind == Kind::Overlimit {
+                    format!("{}{:.0}", mark, c.num)
                 } else {
                     format!("{}{:.1}", mark, c.num)
                 }
@@ -1614,5 +1616,45 @@ mod tests {
         w.refresh_views();
         assert_eq!(w.v_filter.len(), 1, "只有 14% 的武器满足 >= 12");
         assert_eq!(w.v_filter[0], 0);
+    }
+
+    #[test]
+    fn overlimit_step_is_one() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        let i = Kind::Overlimit as usize;
+        w.f.step_clamped(i, 0, 1, usize::MAX);
+        assert_eq!(w.f.conds[i].num, 1.0, "超限筛选步长应为 1");
+        w.f.step_clamped(i, 0, 1, usize::MAX);
+        assert_eq!(w.f.conds[i].num, 2.0);
+    }
+
+    #[test]
+    fn overlimit_le_one_excludes_ten() {
+        let mut t = String::from("lang\t0\n");
+        t += &line(1, 3, 100.0, 100.0, 5.0);
+        t += &line(2, 0, 50.0, 200.0, 10.0);
+        t += &line(3, 0, 50.0, 200.0, 10.0);
+        t += "mdone\n";
+        let mut s = Snap::parse(&t);
+        s.weapons[0].ocap[0] = Some([100.0, 100.0, 100.0, 100.0, 1.0]);
+        s.weapons[1].ocap[0] = Some([100.0, 100.0, 100.0, 101.0, 1.0]);
+        s.weapons[2].ocap[0] = Some([100.0, 100.0, 100.0, 110.0, 1.0]);
+        let mut w = Workshop::default();
+        w.set_snap(s);
+        w.page = 6;
+        w.f.ensure();
+        w.f.conds[Kind::Overlimit as usize] = Cond {
+            kind: Kind::Overlimit,
+            on: true,
+            ge: false,
+            num: 1.0,
+            ..Cond::default()
+        };
+        w.refresh_views();
+        assert_eq!(w.v_filter.len(), 2, "<=1 只应包含 0% 和 1%，不能包含 10%");
+        assert!(!w.v_filter.contains(&2));
     }
 }
