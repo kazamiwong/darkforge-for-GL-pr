@@ -543,6 +543,7 @@ impl Workshop {
                         }
                     }
                 }
+                if a.x { self.f.clear_one(self.f.csel); }
                 if a.y { self.f.clear_all(); }
             }
             Focus::Result => {
@@ -1555,5 +1556,29 @@ mod tests {
         w.handle_filter(Act { a: true, ..Act::default() });
         assert_ne!(w.f.and, before, "确认应执行当前顶部按钮");
         assert_eq!(w.f.focus, Focus::Tool, "执行后仍留在 Tool 区");
+    }
+
+    #[test]
+    fn x_or_tab_resets_only_current_condition() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        let i = Kind::PhysB as usize;
+        w.f.focus = Focus::Cond;
+        w.f.csel = i;
+        w.f.conds[i] = Cond {
+            kind: Kind::PhysB,
+            on: true,
+            ge: false,
+            num: 123.0,
+            num2: 45.0,
+            set: vec!["测试".to_string()],
+            idx: 3,
+        };
+        let other = w.f.conds[Kind::Rarity as usize].clone();
+        w.handle_filter(Act { x: true, ..Act::default() });
+        assert_eq!(w.f.conds[i], Cond { kind: Kind::PhysB, ..Cond::default() }, "X / Tab 应重置当前单项");
+        assert_eq!(w.f.conds[Kind::Rarity as usize], other, "其它条件不受影响");
     }
 }
