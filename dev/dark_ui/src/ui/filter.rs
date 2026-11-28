@@ -186,7 +186,7 @@ impl Workshop {
         }
         let snap = self.snap.as_ref();
         let vf = &mut self.v_filter;
-        self.f.apply(snap, vf);
+        self.f.apply(snap, self.snap_gen, vf);
         self.v_k = self.codex_filtered(key.kcat, &t[5]);
         // 百科搜索：这一类没有结果就跳到第一个有结果的类别
         if self.v_k.is_empty() && !t[5].is_empty() && old.as_ref().is_some_and(|o| o.q[5] != key.q[5]) {

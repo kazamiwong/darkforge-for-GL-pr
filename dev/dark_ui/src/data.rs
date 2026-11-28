@@ -321,6 +321,10 @@ pub struct Metrics {
     pub assault: bool,
     /// 异常的位掩码：0 出血 1 中毒 2 腐败 3 冻伤 4 睡眠 5 死亡 6 发狂
     pub status: u8,
+    /// 面板「附加效果」里异常名称后面的数值，顺序同 status 位；筛选页「异常累计值」排序用
+    pub status_vals: [f32; 7],
+    /// 按槽位顺序取到的第一个异常序号（0 = 没有）；筛选页「异常类别」排序用
+    pub status_first: usize,
     /// 常驻效果（法杖 / 圣印记流派）的名字
     pub res: Vec<String>,
 }
@@ -356,6 +360,8 @@ pub struct Snap {
     /// 筛选页数值（按配方序号），mdone 之后才算齐
     pub metrics: HashMap<u32, Metrics>,
     pub metrics_done: bool,
+    /// mst 行数：诊断包日志用，只统计解析到的行数
+    pub mst_rows: usize,
     /// 全部生成防具（背包里的顺序）
     pub pieces: Vec<Piece>,
     ppos: HashMap<u32, usize>,
@@ -573,6 +579,8 @@ impl Snap {
                         p_spell: 0.0,
                         assault: n(18) != 0,
                         status: n(19).clamp(0, 127) as u8,
+                        status_vals: [0.0; 7],
+                        status_first: 0,
                         res: s(20).split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
                     });
                 }
@@ -580,6 +588,15 @@ impl Snap {
                     if let Some(m) = d.metrics.get_mut(&(n(1) as u32)) {
                         m.spell = fl(2);
                         m.p_spell = fl(3);
+                    }
+                }
+                "mst" if f.len() >= 4 => {
+                    // 诊断日志用：统计实际解析到的 mst 行数。
+                    d.mst_rows += 1;
+                    if let Some(m) = d.metrics.get_mut(&(n(1) as u32)) {
+                        let vals = s(2);
+                        m.status_vals = std::array::from_fn(|i| vals.split(',').nth(i).and_then(|x| x.parse().ok()).unwrap_or(0.0));
+                        m.status_first = n(3).clamp(0, 7) as usize;
                     }
                 }
                 "mdone" => d.metrics_done = true,
@@ -767,6 +784,15 @@ mod tests {
     fn discard_absent_means_false() {
         let s = Snap::parse("w\t1\t3\t0\t0\t0\t1\t5\t-\n");
         assert!(!s.weapons[0].discard);
+    }
+
+    #[test]
+    fn metric_status_values_are_parsed() {
+        let s = Snap::parse("m\t7\t12\t0\t0,0,0,0,0\t0,0,0,0,0\t0\t0,0,0,0,0\t0\t0.0\t0,0,0,0,0\t0,0,0,0,0\t0\t0,0,0,0,0\t0\t0\t0.0\t0,0,0,0,0\t0\t0\t\nms\t7\t0.0\t0.0\nmst\t7\t50.0,0.0,0.0,0.0,0.0,0.0,0.0\t1\nmdone\n");
+        let m = &s.metrics[&7];
+        assert_eq!(m.status_vals[0], 50.0);
+        assert_eq!(m.status_first, 1);
+        assert_eq!(s.mst_rows, 1);
     }
 
 }

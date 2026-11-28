@@ -192,6 +192,7 @@ enum Scroll {
     Pick,
     FResult,
     FCond,
+    FSort,
 }
 
 /// 要过的明细（换快照前不再要）
@@ -1036,7 +1037,7 @@ impl Workshop {
             Scroll::KRow => self.codex_scroll(false),
             Scroll::KRel => self.codex_scroll(true),
             Scroll::Pick => (self.picker.as_ref().map_or(0, |p| p.top), filter::PICK_VIS, self.pick_rows().len()),
-            Scroll::FResult | Scroll::FCond => unreachable!(),
+            Scroll::FResult | Scroll::FCond | Scroll::FSort => unreachable!(),
         }
     }
 
@@ -1058,7 +1059,7 @@ impl Workshop {
                     p.top = top;
                 }
             }
-            Scroll::FResult | Scroll::FCond => unreachable!(),
+            Scroll::FResult | Scroll::FCond | Scroll::FSort => unreachable!(),
         }
     }
 

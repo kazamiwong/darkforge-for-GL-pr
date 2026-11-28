@@ -1,11 +1,35 @@
 //! 本地功能：装备工坊「筛选」页的数值批处理与增量 patch。
 //! 原仓库 workshop.rs 只保留 `workshop_mox_filter::...` 接入点。
 use super::*;
+use eldenring::cs::SpEffectParam;
 
 // API 版本号在原仓库 workshop.rs 的 API 常量里，这里不再单独写数值。
 /// 筛选页数值一帧最多算几把（当前 + 预览两套 weapon_info，另受每帧 1 毫秒预算限制）
 pub(super) const METRIC_PER_TICK: usize = 8;
 pub(super) const METRIC_BUDGET: Duration = Duration::from_millis(1);
+
+/// 面板「附加效果」里异常名称后面的数值，按槽位顺序取第一个能映射出类别的异常。
+/// 没有参数表（离线 / 老版本）时数值全 0，但首个异常序号仍能从定义文件算出来。
+fn status_nums(lib: &Lib, ss: &[i32; 3], repo: Option<&SoloParamRepository>) -> ([f32; 7], usize) {
+    let mut vals = [0.0; 7];
+    let mut first = 0usize;
+    for &sp in ss.iter().filter(|&&x| x > 0) {
+        let Some(k) = (0..STATUS_N).find(|&k| lib.wstat_sp[k].values().any(|&x| x == sp)) else { continue };
+        if first == 0 { first = k + 1; }
+        if let Some(r) = repo.and_then(|r| r.get::<SpEffectParam>(sp as u32)) {
+            vals[k] = match k {
+                0 => r.blood_attack_power() as f32,
+                1 => r.poizon_attack_power() as f32,
+                2 => r.disease_attack_power() as f32,
+                3 => r.freeze_attack_power() as f32,
+                4 => r.sleep_attack_power() as f32,
+                5 => r.curse_attack_power() as f32,
+                _ => r.madness_attack_power() as f32,
+            };
+        }
+    }
+    (vals, first)
+}
 
 /// 筛选页数值：当前一套 + 预览（+rmax 满超限）一套，一批最多 METRIC_PER_TICK 把 / 1 毫秒。
 /// 行格式见 workshop.rs 文件头 m；算完输出 mdone。
@@ -36,9 +60,11 @@ pub(super) fn metric_lines(d: &Defs, st: &St, pgd: &PlayerGameData, weapons: &[W
         let ovl_pct = cap_rec.map_or(0.0, |(_, hi, cap, _)| overlimit_pct(hi, cap));
         let cap_pre = if d.items.overlimit.is_some() { std::array::from_fn(|i| if now.cor[i] > 0.0 { pre.cor[i] * cm as f32 } else { 0.0 }) } else { [0.0; 5] };
         let (mut mask, mut assault) = (0u8, 0u8);
+        let (mut status_vals, mut status_first) = ([0.0; 7], 0usize);
         if let Recipe::W { st: ss, atk, .. } = &rec.recipe {
             mask = status_mask(&d.lib, ss);
             assault = (*atk > 0) as u8;
+            (status_vals, status_first) = status_nums(&d.lib, ss, Some(*repo));
         }
         let res_names = match &rec.recipe {
             Recipe::W { res, .. } => res.iter().filter(|&&s| s > 0).filter_map(|s| {
@@ -56,6 +82,7 @@ pub(super) fn metric_lines(d: &Defs, st: &St, pgd: &PlayerGameData, weapons: &[W
             assault, mask, esc(&res_names)
         ));
         out.push_str(&format!("wop\t{}\t{:.1}\n", r.k, ovl_pct));
+        out.push_str(&format!("mst\t{}\t{}\t{}\n", r.k, nums(&status_vals), status_first));
         out.push_str(&format!("ms\t{}\t{:.1}\t{:.1}\n", r.k, spell_now, spell_pre));
         done += 1;
         if t0.elapsed() >= METRIC_BUDGET { break; }
@@ -97,5 +124,19 @@ mod tests {
         assert_eq!(overlimit_pct(100.0, 114.0).round(), 14.0, "114 / 100 = +14%");
         assert_eq!(overlimit_pct(100.0, 100.0), 0.0, "到原上限就是 0%");
         assert_eq!(overlimit_pct(0.0, 114.0), 0.0, "没有原上限时不算");
+    }
+
+    #[test]
+    fn status_nums_takes_first_mappable_slot() {
+        let mut lib = Lib::default();
+        lib.wstat_sp = vec![std::collections::HashMap::new(); STATUS_N];
+        lib.wstat_sp[2].insert(1, 123);
+        lib.wstat_sp[0].insert(1, 456);
+        let (vals, first) = status_nums(&lib, &[-1, 123, 456], None);
+        assert_eq!(first, 3, "第一个可映射的槽是腐败");
+        assert_eq!(vals, [0.0; 7], "没有参数表时数值为 0");
+
+        let (_, first) = status_nums(&lib, &[-1, -1, -1], None);
+        assert_eq!(first, 0, "没有异常时为 0");
     }
 }
