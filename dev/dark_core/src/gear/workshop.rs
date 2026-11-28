@@ -403,6 +403,7 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
             }
             Err(m) => (format!("err\t{}", m[lang]), String::new()),
         };
+        log(&format!("装备工坊：{}", text.replace('\t', " ")));
         with(|w| {
             w.result = (w.result.0 + 1, text);
             if !patch.is_empty() {

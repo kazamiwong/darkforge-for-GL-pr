@@ -833,7 +833,15 @@ fn discard_line(l: &str) -> Option<(i32, u32, &str)> {
         return None;
     }
     let f: Vec<&str> = l.split('\t').collect();
-    Some((f.first()?.trim_start_matches('\u{feff}').parse().ok()?, f.get(2)?.parse().ok()?, *f.get(3)?))
+    if f.len() < 4 { return None; }
+    let slot = f[0].trim_start_matches('\u{feff}').parse().ok()?;
+    // 正常行：格子 <TAB> 0 <TAB> base <TAB> 角色名；
+    // 旧坏行：格子 <TAB> 0 <TAB> 角色名 <TAB> base（批量弃置曾写反过）
+    if let Ok(base) = f[2].parse() {
+        Some((slot, base, f[3]))
+    } else {
+        Some((slot, f[3].parse().ok()?, f[2]))
+    }
 }
 
 fn with_discarded<R>(who: &Who, f: impl FnOnce(&std::collections::HashSet<u32>) -> R) -> R {
@@ -888,6 +896,7 @@ mod tests {
     fn discard_lines() {
         assert_eq!(discard_line("2\t0\t240010000\t褪色者"), Some((2, 240010000, "褪色者")));
         assert_eq!(discard_line("\u{feff}2\t0\t240010000\t褪色者"), Some((2, 240010000, "褪色者")), "文件开头的 BOM");
+        assert_eq!(discard_line("2\t0\t褪色者\t240010000"), Some((2, 240010000, "褪色者")), "旧坏行也认");
         assert_eq!(discard_line("2\t0\t240010000"), None, "缺角色名的不认");
         assert_eq!(discard_line("# 格子\t类别\t编号\t角色名"), None);
         assert_eq!(discard_line("  "), None);

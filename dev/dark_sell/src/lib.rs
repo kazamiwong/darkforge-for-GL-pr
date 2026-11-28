@@ -412,8 +412,18 @@ fn discard_parse(text: &str, slot: i32, name: &str) -> HashSet<u32> {
     text.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
-            let ours = f.len() >= 4 && f[0].trim_start_matches('\u{feff}').parse::<i32>().ok() == Some(slot) && f[3] == name;
-            ours.then(|| f[2].parse::<u32>().ok()).flatten()
+            if f.len() < 4 || f[0].trim_start_matches('\u{feff}').parse::<i32>().ok() != Some(slot) {
+                return None;
+            }
+            // 正常行：格子 <TAB> 0 <TAB> base <TAB> 角色名；
+            // 旧坏行：格子 <TAB> 0 <TAB> 角色名 <TAB> base（批量弃置曾写反过）
+            if f[3] == name {
+                f[2].parse::<u32>().ok()
+            } else if f[2] == name {
+                f[3].parse::<u32>().ok()
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -1140,6 +1150,7 @@ mod tests {
         let t = "# 格子\t类别\t编号\t角色名\r\n0\t0\t1230000\t褪色者\r\n0\t0\t1240000\t别人\n1\t0\t1250000\t褪色者\n0\t0\t1260000\n";
         assert_eq!(discard_parse(t, 0, "褪色者"), HashSet::from([1230000]), "同格子别的角色名、别的格子、缺角色名的都不算");
         assert_eq!(discard_parse(t, 0, "别人"), HashSet::from([1240000]));
+        assert_eq!(discard_parse("0\t0\t褪色者\t1230000\n", 0, "褪色者"), HashSet::from([1230000]), "旧坏行也认");
         assert!(discard_parse("", 0, "褪色者").is_empty());
     }
 

@@ -3474,22 +3474,60 @@ fn locked_keys(text: &str, who: &(i32, String)) -> HashSet<(usize, u32)> {
 /// 读取：dark_core（快照、回收）、dark_sell（出售）。dark_sell 只读不写，避免两个 DLL 同时写同一份文件。
 const DISCARD_FILE: &str = "discard_items.txt";
 
-/// 名单全文（没有这个文件就是空的）
-fn discard_text() -> String {
-    fs::read_to_string(data_dir().join(DISCARD_FILE)).unwrap_or_default()
+/// 名单的一行 → (格子, base, 角色名)。兼容旧版把角色名和 base 写反的坏行。
+fn discard_fields(l: &str) -> Option<(i32, u32, &str)> {
+    let f: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
+    if f.len() < 4 { return None; }
+    let slot = f[0].trim_start_matches('\u{feff}').parse::<i32>().ok()?;
+    if let Ok(base) = f[2].parse::<u32>() {
+        Some((slot, base, f[3]))
+    } else if let Ok(base) = f[3].parse::<u32>() {
+        // 旧坏行：格子 <TAB> 0 <TAB> 角色名 <TAB> base
+        Some((slot, base, f[2]))
+    } else {
+        None
+    }
 }
 
-/// 名单的一行（已按 TAB 切开）是不是这个角色的：格子、角色名都对上
-fn discard_ours(f: &[&str], who: &(i32, String)) -> bool {
-    f.len() >= 4 && f[0].trim_start_matches('\u{feff}').parse::<i32>().ok() == Some(who.0) && f[3] == who.1
+/// 生成一行正确格式的弃置记录：格子 <TAB> 0 <TAB> base <TAB> 角色名
+fn discard_row(who: &(i32, String), base: u32) -> String {
+    format!("{}\t0\t{}\t{}", who.0, base, who.1)
+}
+
+/// 名单全文（没有这个文件就是空的）。读到旧坏行就顺手改正写回。
+fn discard_text() -> String {
+    let p = data_dir().join(DISCARD_FILE);
+    let raw = fs::read_to_string(&p).unwrap_or_default();
+    if raw.is_empty() { return raw; }
+    let mut keep: Vec<String> = Vec::new();
+    let mut fixed = false;
+    for l in raw.lines() {
+        let l = l.trim_end_matches('\r');
+        if l.trim().is_empty() || l.starts_with('#') { continue; }
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() >= 4 && f[2].parse::<u32>().is_err() && f[3].parse::<u32>().is_ok() {
+            keep.push(format!("{}\t{}\t{}\t{}", f[0], f[1], f[3], f[2]));
+            fixed = true;
+        } else {
+            keep.push(l.to_string());
+        }
+    }
+    if !fixed { return raw; }
+    discard_save(&keep);
+    let mut out = String::from("# 格子\t类别（0 武器）\t编号（生成武器的 base = 参数行 id / 10000 * 10000）\t角色名\n");
+    for l in keep {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    out
 }
 
 /// 名单里这个角色的 base 编号
 fn discard_keys(text: &str, who: &(i32, String)) -> HashSet<u32> {
     text.lines()
         .filter_map(|l| {
-            let f: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
-            discard_ours(&f, who).then(|| f[2].parse::<u32>().ok()).flatten()
+            let (slot, base, name) = discard_fields(l)?;
+            (slot == who.0 && name == who.1).then_some(base)
         })
         .collect()
 }
@@ -3518,15 +3556,15 @@ fn discard_toggle(who: &(i32, String), base: u32) -> bool {
         if l.trim().is_empty() || l.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = l.split('\t').collect();
-        if discard_ours(&f, who) && f[2].parse::<u32>().ok() == Some(base) {
+        let Some((slot, b, name)) = discard_fields(&l) else { keep.push(l); continue };
+        if slot == who.0 && name == who.1 && b == base {
             had = true;
             continue;
         }
         keep.push(l);
     }
     if !had {
-        keep.push(format!("{}\t0\t{base}\t{}", who.0, who.1));
+        keep.push(discard_row(who, base));
     }
     discard_save(&keep);
     !had
@@ -3542,8 +3580,8 @@ fn discard_remove(who: &(i32, String), bases: &[u32]) {
         if l.trim().is_empty() || l.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = l.split('\t').collect();
-        if discard_ours(&f, who) && f[2].parse::<u32>().ok().is_some_and(|b| bases.contains(&b)) {
+        let Some((slot, b, name)) = discard_fields(&l) else { keep.push(l); continue };
+        if slot == who.0 && name == who.1 && bases.contains(&b) {
             hit += 1;
             continue;
         }
@@ -3581,8 +3619,8 @@ fn discard_prune(pgd: &PlayerGameData, who: &(i32, String)) -> usize {
         if l.trim().is_empty() || l.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = l.split('\t').collect();
-        if discard_ours(&f, who) && f[2].parse::<u32>().ok().is_some_and(|b| !live.contains(&b)) {
+        let Some((slot, b, name)) = discard_fields(&l) else { keep.push(l); continue };
+        if slot == who.0 && name == who.1 && !live.contains(&b) {
             gone += 1;
             continue;
         }
@@ -3668,12 +3706,10 @@ pub(in crate::gear) fn discard_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData
     let mut have = HashSet::new();
     for l in discard_text().lines().map(|l| l.trim_end_matches('\r').to_string()) {
         if l.trim().is_empty() || l.starts_with('#') { continue; }
-        let f: Vec<&str> = l.split('\t').collect();
-        if discard_ours(&f, who) {
-            if let Ok(b) = f[2].parse::<u32>() {
-                if !mark && bases.contains(&b) { continue; }
-                have.insert(b);
-            }
+        let Some((slot, b, name)) = discard_fields(&l) else { keep.push(l); continue };
+        if slot == who.0 && name == who.1 {
+            if !mark && bases.contains(&b) { continue; }
+            have.insert(b);
         }
         keep.push(l);
     }
@@ -3681,7 +3717,7 @@ pub(in crate::gear) fn discard_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData
     if mark {
         for b in &bases {
             if have.insert(*b) {
-                keep.push(format!("{}\t0\t{}\t{}", who.0, who.1, b));
+                keep.push(discard_row(who, *b));
                 changed_bases.push(*b);
             }
         }
@@ -3689,11 +3725,11 @@ pub(in crate::gear) fn discard_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData
         changed_bases = bases.iter().copied().filter(|b| have.contains(b)).collect();
     }
     if changed_bases.is_empty() {
-        return Err(e("这些武器的弃置标记本来就没变", "The discard marks were already up to date"));
+        return Err(e("这些武器的弃置标记本来还没变", "The discard marks were already up to date"));
     }
     discard_save(&keep);
     let changed = changed_bases.len();
-    log(&format!("批量弃置：{} {} 把，跳过 {} 把", who.1, if mark { "标记" } else { "取消" }, changed));
+    log(&format!("批量弃置：{} {} {changed} 把，跳过 {} 把", who.1, if mark { "标记" } else { "取消" }, skipped));
     let changed_ids: Vec<u32> = pairs.iter().filter(|(_, b)| changed_bases.contains(b)).map(|(k, _)| *k).collect();
     let tail = if skipped > 0 { format!("（跳过 {} 把）", skipped) } else { String::new() };
     let msg = if mark {
@@ -6193,8 +6229,16 @@ mod tests {
         let me = (2, "褪色者".to_string());
         assert_eq!(discard_keys(t, &me), HashSet::from([240010000]));
         assert_eq!(discard_keys(t, &(2, "别人".into())), HashSet::from([240020000]));
-        assert!(discard_ours(&["\u{feff}2", "0", "1", "褪色者"], &me), "文件开头带 BOM 也认");
-        assert!(!discard_ours(&["2", "0", "1"], &me));
+        assert_eq!(discard_fields("\u{feff}2\t0\t1\t褪色者"), Some((2, 1, "褪色者")), "文件开头带 BOM 也认");
+        assert_eq!(discard_fields("2\t0\t1"), None);
+    }
+
+    #[test]
+    fn discard_fields_tolerate_swapped_legacy_rows() {
+        assert_eq!(discard_fields("2\t0\t240010000\t褪色者"), Some((2, 240010000, "褪色者")));
+        assert_eq!(discard_fields("2\t0\t褪色者\t240010000"), Some((2, 240010000, "褪色者")), "旧坏行也按角色+base认");
+        assert_eq!(discard_keys("2\t0\t褪色者\t240010000\n", &(2, "褪色者".into())), HashSet::from([240010000]));
+        assert_eq!(discard_row(&(2, "褪色者".into()), 240010000), "2\t0\t240010000\t褪色者");
     }
 
     #[test]
