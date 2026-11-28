@@ -23,9 +23,10 @@ pub(super) fn merge_line(d: &mut Snap, f: &[&str]) -> bool {
     }
 }
 
-/// 每把武器自己的超限倍率：第一条 `wocap` 的超限上限相对原上限的百分比（不带 %）。
-/// 武器详情里的「超限」行和筛选页的「超限」条件共用这里，保证显示与筛选一致。
+/// 每把武器自己的超限百分比（不带 %）。
+/// 优先取数值批发来的 `wop`（和原「超限」页同一个数，每把武器都有）；老快照或只有明细时才按 `wocap` 反算。
 pub(super) fn overlimit_pct(w: &Wpn) -> f32 {
+    if let Some(p) = w.opct { return p; }
     w.ocap.iter().flatten().next().map_or(0.0, |c| {
         if c[2] > 0.0 { (c[3] / c[2] - 1.0) * 100.0 } else { 0.0 }
     })
@@ -45,11 +46,13 @@ mod tests {
     }
 
     #[test]
-    fn overlimit_pct_uses_first_cap_row() {
+    fn overlimit_pct_prefers_wop_then_falls_back_to_cap_row() {
         let mut w = Wpn::default();
         assert_eq!(overlimit_pct(&w), 0.0, "没有超限数据时为 0");
         w.ocap[0] = Some([100.0, 105.0, 100.0, 114.0, 1.0]);
-        assert_eq!(overlimit_pct(&w).round(), 14.0, "114 / 100 = +14%");
+        assert_eq!(overlimit_pct(&w).round(), 14.0, "老快照没有 wop 时才按 114 / 100 反算");
+        w.opct = Some(9.0);
+        assert_eq!(overlimit_pct(&w).round(), 9.0, "有 wop 就直接用超限页那个数");
     }
 
     #[test]
@@ -66,5 +69,12 @@ mod tests {
         assert_eq!(m.spell, 350.0);
         assert_eq!(m.p_spell, 420.0);
         assert!(s.metrics_done);
+    }
+
+    #[test]
+    fn wop_line_is_parsed() {
+        let s = Snap::parse("w\t7\t3\t0\t0\t0\t1\t5\t-\t0\t12\nwop\t7\t14.0\n");
+        assert_eq!(s.weapons[0].opct, Some(14.0));
+        assert_eq!(overlimit_pct(&s.weapons[0]).round(), 14.0);
     }
 }

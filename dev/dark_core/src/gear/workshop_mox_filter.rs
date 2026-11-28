@@ -28,9 +28,12 @@ pub(super) fn metric_lines(d: &Defs, st: &St, pgd: &PlayerGameData, weapons: &[W
             weapon_info_capped(d, repo, rec, base, target, stats),
         ) else { done += 1; continue };
         let cm = cast_base(&d.lib, rec).map_or(1.0, |b| b / 100.0) * omni_mult(&d.lib, match &rec.recipe { Recipe::W { cor, .. } => cor, _ => &[0.0; 5] });
-        let cap_now = d.items.overlimit.as_ref().and_then(|o| overlimit::cap_rec(&d.lib, rec, o)).map_or([0.0; 5], |x| {
+        let cap_rec = d.items.overlimit.as_ref().and_then(|o| overlimit::cap_rec(&d.lib, rec, o));
+        let cap_now = cap_rec.map_or([0.0; 5], |x| {
             std::array::from_fn(|i| if matches!(&rec.recipe, Recipe::W { cor, .. } if cor[i] > 0.0) { x.2 * now.cor_rate[i] * cm as f32 } else { 0.0 })
         });
+        // 和「超限」页的说明文字同一个数：这把武器自己的超限上限相对原上限的百分比。
+        let ovl_pct = cap_rec.map_or(0.0, |(_, hi, cap, _)| overlimit_pct(hi, cap));
         let cap_pre = if d.items.overlimit.is_some() { std::array::from_fn(|i| if now.cor[i] > 0.0 { pre.cor[i] * cm as f32 } else { 0.0 }) } else { [0.0; 5] };
         let (mut mask, mut assault) = (0u8, 0u8);
         if let Recipe::W { st: ss, atk, .. } = &rec.recipe {
@@ -52,6 +55,7 @@ pub(super) fn metric_lines(d: &Defs, st: &St, pgd: &PlayerGameData, weapons: &[W
             nums(&pre.base), nums(&pre.bonus), pre.crit as i32, nums(&pre.guard), pre.boost as i32, pre.weight, nums(&cap_pre),
             assault, mask, esc(&res_names)
         ));
+        out.push_str(&format!("wop\t{}\t{:.1}\n", r.k, ovl_pct));
         out.push_str(&format!("ms\t{}\t{:.1}\t{:.1}\n", r.k, spell_now, spell_pre));
         done += 1;
         if t0.elapsed() >= METRIC_BUDGET { break; }
@@ -62,6 +66,11 @@ pub(super) fn metric_lines(d: &Defs, st: &St, pgd: &PlayerGameData, weapons: &[W
     } else {
         (out, Some(done))
     }
+}
+
+/// 「超限」页说明用的百分比：这把武器的超限上限相对原上限，不带 %。
+fn overlimit_pct(hi: f32, cap: f32) -> f32 {
+    if hi > 0.0 { (cap / hi - 1.0) * 100.0 } else { 0.0 }
 }
 
 /// 批量弃置结果的增量行：wd <武器序号> <0|1>
@@ -77,4 +86,16 @@ pub(super) fn patch_lock(ids: &[u32], discard_ids: &[u32], mark: bool) -> String
     for k in ids { p.push_str(&format!("wl\t{k}\t{}\n", mark as u8)); }
     for k in discard_ids { p.push_str(&format!("wd\t{k}\t0\n")); }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlimit_pct_matches_overlimit_page() {
+        assert_eq!(overlimit_pct(100.0, 114.0).round(), 14.0, "114 / 100 = +14%");
+        assert_eq!(overlimit_pct(100.0, 100.0), 0.0, "到原上限就是 0%");
+        assert_eq!(overlimit_pct(0.0, 114.0), 0.0, "没有原上限时不算");
+    }
 }

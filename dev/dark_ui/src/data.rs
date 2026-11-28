@@ -228,6 +228,8 @@ pub struct Wpn {
     pub need: u32,
     /// 超限：有补正的每项（现在, 中位, 原上限, 超限上限, 每颗），都换算成面板上的数
     pub ocap: [Option<[f32; 5]>; 5],
+    /// 这把武器自己的超限上限相对原上限的百分比（数值批的 wop 行，超限页右侧显示的那个数），没有时 None
+    pub opct: Option<f32>,
     /// 明细来了没有（没来时只有索引：序号、稀有度、装备着、锁定、wepType）、有超限数据（超限页列得出来）
     pub loaded: bool,
     pub ovl_able: bool,
@@ -692,6 +694,11 @@ impl Snap {
                     if let Some(i) = wpn(d) {
                         let k = n(2).clamp(0, 4) as usize;
                         d.weapons[i].ocap[k] = Some(std::array::from_fn(|j| fl(3 + j)));
+                    }
+                }
+                "wop" if f.len() >= 3 => {
+                    if let Some(i) = wpn(d) {
+                        d.weapons[i].opct = Some(fl(2));
                     }
                 }
                 "aovl" if f.len() >= 9 => {

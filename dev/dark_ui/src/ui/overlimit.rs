@@ -415,7 +415,11 @@ impl Workshop {
             OItem::A(_, a) => vec![(self.t("减伤倍率", "Negation multiplier").to_string(), [a.m, a.med, a.hi, a.cap, a.step])],
         };
         let armor = matches!(it, OItem::A(..));
-        let pct = bars.first().map_or(0.0, |(_, c)| if c[2] > 0.0 { (c[3] / c[2] - 1.0) * 100.0 } else { 0.0 });
+        // 和详情栏 / 超限筛选共用同一个百分比：优先数值批的 wop，没有时才按 wocap 反算。
+        let pct = match &it {
+            OItem::W(wp) => crate::data_mox_filter::overlimit_pct(wp),
+            OItem::A(_, a) => if a.hi > 0.0 { (a.cap / a.hi - 1.0) * 100.0 } else { 0.0 },
+        };
         // 法杖、圣印记以外的武器每把的超限上限各有高低（dark_core overlimit::cap_rec）；2026-11-22 起不低于原上限，
         // 抽得最低的正好等于原上限（「再高 0%」不好看，单说「到原上限」）；老的 dark_core 还可能比原上限低
         let low = pct.round() < 0.0;
