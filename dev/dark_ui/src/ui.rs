@@ -23,7 +23,7 @@ use crate::data::{Aff, CurseRow, NmFam, Opt, Piece, Prev, Snap, Wpn, NM_SLOTS};
 mod codex;
 mod curse;
 mod filter;
-mod filter_page;
+mod local_filter;
 mod overlimit;
 mod pinyin;
 mod reforge;
@@ -31,7 +31,7 @@ mod seal;
 
 pub use codex::Codex;
 use filter::{Picker, ViewKey};
-use filter_page::FilterState;
+use local_filter::FilterState;
 
 /// 一张已经能画的图
 #[derive(Clone, Copy)]
@@ -459,7 +459,7 @@ impl Workshop {
         self.snap = Some(snap);
         self.asked.clear();
         self.search_asked = false;
-        self.f.metrics_asked = false;
+        local_filter::on_new_snap(self);
         self.snap_gen += 1;
         self.refresh_views();
     }
@@ -480,7 +480,7 @@ impl Workshop {
     pub fn loading(&self) -> bool {
         self.loading > 0
             || (self.search_asked && !self.snap.as_ref().is_some_and(|s| s.search_done))
-            || (self.page == 6 && self.f.metrics_asked && !self.snap.as_ref().is_some_and(|s| s.metrics_done))
+            || (self.page == 6 && local_filter::loading(self))
     }
 
     /// 这一帧用得到的明细（看得见的行，前后各留一点余量）里还没要过的，一次要齐。滚动时余量里的行先到，滚进来就已经有了
@@ -495,10 +495,8 @@ impl Workshop {
             self.reqs.push(Req::Want("s\n".to_string()));
             self.loading = 30;
         }
-        if self.page == 6 && !self.f.metrics_asked {
-            self.f.metrics_asked = true;
-            self.reqs.push(Req::Want("m\n".to_string()));
-            self.loading = 30;
+        if self.page == 6 {
+            local_filter::request_metrics(self);
         }
         let asks = self.asks();
         let Some(s) = &self.snap else { return };
@@ -543,7 +541,7 @@ impl Workshop {
                 let v = near(self.oview(), self.otop, LIST_VIS, LIST_MARGIN, self.osel);
                 if self.otab == 0 { v.into_iter().map(|p| Ask::W(s.weapons[p].idx)).collect() } else { v.into_iter().map(|p| Ask::A(s.pieces[p].idx)).collect() }
             }
-            6 => near(&self.v_filter, self.f.top, LIST_VIS, LIST_MARGIN, self.f.rsel).into_iter().map(|p| Ask::W(s.weapons[p].idx)).collect(),
+            6 => local_filter::asks(self, s),
             _ => Vec::new(),
         }
     }
@@ -851,7 +849,7 @@ impl Workshop {
         if a != Act::default() {
             self.follow = true;
         }
-        let data_busy = self.page == 6 && self.f.metrics_asked && !self.snap.as_ref().is_some_and(|s| s.metrics_done);
+        let data_busy = self.page == 6 && local_filter::data_busy(self);
         if self.waiting || data_busy || self.snap.is_none() {
             if a.b && !self.waiting {
                 self.reqs.push(Req::Close);
@@ -859,7 +857,7 @@ impl Workshop {
             return;
         }
         if self.page == 6 {
-            return self.handle_filter(a);
+            return local_filter::handle(self, a);
         }
         if self.confirm {
             if (a.a || a.y) && self.confirm_ready() {
@@ -992,6 +990,9 @@ impl Workshop {
 
     /// 滚动：（第一行, 一屏几行, 总行数），都按行算（格子一行 GRID_COLS 格）
     fn scroll_info(&self, sc: Scroll) -> (usize, usize, usize) {
+        if let Some(v) = local_filter::scroll_info(self, sc) {
+            return v;
+        }
         match sc {
             Scroll::Src => (self.top[0], LIST_VIS, self.src_view().len()),
             Scroll::Cell => (self.top[2] / GRID_COLS, GRID_VIS, self.cells_len().div_ceil(GRID_COLS)),
@@ -1000,14 +1001,16 @@ impl Workshop {
             Scroll::KRow => self.codex_scroll(false),
             Scroll::KRel => self.codex_scroll(true),
             Scroll::Pick => (self.picker.as_ref().map_or(0, |p| p.top), filter::PICK_VIS, self.pick_rows().len()),
-            Scroll::FResult => (self.f.top, LIST_VIS, self.v_filter.len()),
-            Scroll::FCond => (self.f.ctop, filter_page::F_VIS, filter_page::F_CONDS),
+            Scroll::FResult | Scroll::FCond => unreachable!(),
         }
     }
 
     /// 鼠标翻列表：选中的行留在原地（翻出屏幕也不动），列表不再跟着它
     fn set_top(&mut self, sc: Scroll, top: usize) {
         self.follow = false;
+        if local_filter::set_top(self, sc, top) {
+            return;
+        }
         match sc {
             Scroll::Src => self.top[0] = top,
             Scroll::Cell => self.top[2] = top * GRID_COLS,
@@ -1020,8 +1023,7 @@ impl Workshop {
                     p.top = top;
                 }
             }
-            Scroll::FResult => self.f.top = top,
-            Scroll::FCond => self.f.ctop = top,
+            Scroll::FResult | Scroll::FCond => unreachable!(),
         }
     }
 
@@ -1082,7 +1084,7 @@ impl Workshop {
         let io = ui.io();
         let p = io.mouse_pos;
         // 筛选页的批量确认用 f.pending，也要像其它页的 self.confirm 一样挡住底层点击
-        let confirm = self.confirm || (self.page == 6 && self.f.pending.is_some());
+        let confirm = self.confirm || (self.page == 6 && local_filter::confirm_pending(self));
         let (picker, menu) = (self.picker.is_some(), self.sort_menu.is_some());
         let allowed = |h: Hit| {
             if confirm {
@@ -1130,14 +1132,15 @@ impl Workshop {
         if !matches!(hit, None | Some(Hit::Area(_) | Hit::Bar(_) | Hit::Guide(_))) {
             self.head = false;
         }
+        if self.page == 6 && local_filter::mouse(self, hit) {
+            return out;
+        }
         let a = Act { a: true, ..Act::default() };
         match hit {
-            Some(Hit::Ok) if self.page == 6 => self.handle_filter(Act { a: true, ..Act::default() }),
             Some(Hit::Ok) if !self.confirm_ready() => {}
             Some(Hit::Ok) if self.page == 1 => self.reforge_go(),
             Some(Hit::Ok) if self.page == 2 => self.overlimit_go(),
             Some(Hit::Ok) => self.apply(),
-            Some(Hit::Cancel) if self.page == 6 => self.handle_filter(Act { b: true, ..Act::default() }),
             Some(Hit::Cancel) => self.confirm = false,
             _ if confirm => {}
             Some(Hit::Area(_)) => {}
@@ -1145,7 +1148,6 @@ impl Workshop {
                 self.drag = Some(sc);
                 self.drag_to(sc, p[1]);
             }
-            Some(Hit::Guide(k)) if self.page == 6 && k.a => self.mouse_guide_a(),
             Some(Hit::Guide(k)) => self.handle(k),
             Some(Hit::PRow(i)) => self.picker_click(i),
             Some(Hit::KfBtn) => self.open_picker(),
@@ -1178,31 +1180,6 @@ impl Workshop {
                 self.handle_reforge(a);
             }
             Some(Hit::QuickForge) => self.quick_reforge(),
-            Some(Hit::FAnd) => self.f.toggle_and(),
-            Some(Hit::FPreview) => self.f.toggle_preview(),
-            Some(Hit::FCond(i)) => self.mouse_focus_cond(i),
-            Some(Hit::FEnable(i)) => {
-                self.mouse_focus_cond(i);
-                self.f.toggle_enable(i);
-            }
-            Some(Hit::FStep(i, b, d)) => {
-                self.mouse_focus_cond(i);
-                self.filter_step(i, b, d);
-            }
-            Some(Hit::FCmp(i)) => {
-                self.mouse_focus_cond(i);
-                self.f.toggle_cmp(i);
-            }
-            Some(Hit::FClear(i)) => {
-                self.mouse_focus_cond(i);
-                self.f.clear_one(i);
-            }
-            Some(Hit::FClearAll) => self.f.clear_all(),
-            Some(Hit::FSortBtn) => self.f.toggle_sort_menu(),
-            Some(Hit::FSortOrd) => self.f.toggle_order(),
-            Some(Hit::FSortRow(i)) => self.f.pick_sort(i),
-            Some(Hit::FAct(i)) => self.mouse_act_click(i),
-            Some(Hit::FResult(i)) => self.mouse_result_click(i),
             Some(Hit::Tab(i)) => {
                 self.filter = i;
                 self.sel = [0; 4];
@@ -1244,9 +1221,8 @@ impl Workshop {
                 d.sprite("MENU_SL_Cursor", x + (w - k) / 2.0, y + (hh - k) / 2.0, k, k, 0.45);
             }
             Hit::Tab(_) | Hit::WTab(_) | Hit::OTab(_) | Hit::KTab(_) => d.sprite("MENU_FL_Tab_Cursor", x + w / 2.0 - 42.0, y + hh / 2.0 - 36.0, 84.0, 72.0, 0.45),
-            Hit::Page(_) | Hit::Guide(_) | Hit::Ok | Hit::Cancel | Hit::KfBtn | Hit::KfClear | Hit::QClear | Hit::SortBtn | Hit::SortOrd
-            | Hit::FAnd | Hit::FPreview | Hit::FEnable(_) | Hit::FStep(..) | Hit::FCmp(_) | Hit::FClear(_) | Hit::FClearAll
-            | Hit::FSortBtn | Hit::FSortOrd | Hit::FSortRow(_) | Hit::FAct(_) => d.rect(x, y, w, hh, GOLD, 0.16),
+            Hit::Page(_) | Hit::Guide(_) | Hit::Ok | Hit::Cancel | Hit::KfBtn | Hit::KfClear | Hit::QClear | Hit::SortBtn | Hit::SortOrd => d.rect(x, y, w, hh, GOLD, 0.16),
+            h if local_filter::is_button_hit(h) => d.rect(x, y, w, hh, GOLD, 0.16),
             _ => d.sprite("MENU_FL_Cursor_Wide", x - 8.0, y + 2.0, w + 16.0, hh - 4.0, 0.35),
         }
     }
@@ -1277,7 +1253,7 @@ impl Workshop {
         self.s = (screen[0] / 1920.0).min(screen[1] / 1080.0);
         self.o = [(screen[0] - 1920.0 * self.s) / 2.0, (screen[1] - 1080.0 * self.s) / 2.0];
         self.confirm_t = if self.confirm { self.confirm_t + ui.io().delta_time } else { 0.0 };
-        if self.f.pending.is_some() { self.f.confirm_t += ui.io().delta_time; } else { self.f.confirm_t = 0.0; }
+        local_filter::tick_confirm(self, ui.io().delta_time);
         self.refresh_views();
         let m = self.mouse(ui);
         self.handle(Act { b: act.b || m.b, ..act });
@@ -1302,7 +1278,7 @@ impl Workshop {
             d.sprite_cover("MENU_BaseMain_01", screen, 0.96);
             self.draw_title(&mut d);
             if self.page == 6 {
-                self.draw_filter(&mut d);
+                local_filter::draw(self, &mut d);
                 self.draw_guide(&mut d);
             } else if self.page == 1 {
                 self.draw_reforge(&mut d);
@@ -1383,7 +1359,7 @@ impl Workshop {
         if let Some(s) = self.snap.as_ref().filter(|_| self.page != 5) {
             // 右上角：这一页消耗的材料（继承 融锻之心、重铸 武器重铸石、超限 这一类的超限锻造石；魇印 魇火数、咒痕 反转了几道，0 不标红）
             let (name, n, icon) = if self.page == 6 {
-                (self.t("结果", "Results"), self.v_filter.len() as u32, 0)
+                (self.t("结果", "Results"), local_filter::title_count(self), 0)
             } else if self.page == 1 {
                 (self.t("武器重铸石", "Weapon Reforge Stone"), s.rstones, s.rstone_icon)
             } else if self.page == 4 {
@@ -1866,6 +1842,9 @@ fn near(view: &[usize], top: usize, vis: usize, m: usize, sel: usize) -> Vec<usi
 
 /// 这一项属于哪个能滚的列表
 fn scroll_of(h: Hit) -> Option<Scroll> {
+    if let Some(sc) = local_filter::scroll_of(h) {
+        return Some(sc);
+    }
     Some(match h {
         Hit::Area(s) | Hit::Bar(s) => s,
         Hit::Src(_) => Scroll::Src,
@@ -1875,8 +1854,6 @@ fn scroll_of(h: Hit) -> Option<Scroll> {
         Hit::KRow(_) => Scroll::KRow,
         Hit::KRel(_) => Scroll::KRel,
         Hit::PRow(_) => Scroll::Pick,
-        Hit::FResult(_) => Scroll::FResult,
-        Hit::FCond(_) | Hit::FEnable(_) | Hit::FStep(..) | Hit::FCmp(_) | Hit::FClear(_) => Scroll::FCond,
         _ => return None,
     })
 }

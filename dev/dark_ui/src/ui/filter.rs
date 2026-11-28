@@ -10,7 +10,7 @@
 //!     减伤率 = 八种减伤的平均，和重量都是游戏参数里这件现在的数（dark_core 索引 a 行最后两列）。默认 = 穿着的在前、按获得时间（降序 = 新的在前）；
 //!     按稀有度 / 减伤率 / 重量排时一样的再按默认的顺序。换排序时选中的来源跟着走。
 //!     手柄：列表第一行按上到标题栏（落在词条筛选上），左右在 排序 / 升降序 / 词条筛选 之间走，A 打开 / 切换，X 恢复默认。
-use super::filter_page::FilterKey;
+use super::local_filter::FilterKey;
 use super::reforge::wtype_name;
 use super::*;
 

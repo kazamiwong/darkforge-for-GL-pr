@@ -1,4 +1,5 @@
-//! 装备工坊「筛选」页：按数值 / 类别 / 词条筛武器，按选中条件排序，结果里弃置、锁定、跳转。
+//! 本地功能：装备工坊「筛选」页。原仓库文件只保留 `local_filter::...` 接入点。
+//! 按数值 / 类别 / 词条筛武器，按选中条件排序，结果里弃置、锁定、跳转。
 //! 数值来自 dark_core 的 m 批处理（当前 + 预览 +5 满超限两套），没算完之前不筛、也不收操作。
 use super::reforge::wtype_name;
 use super::*;
@@ -887,6 +888,112 @@ impl Workshop {
         d.text_mid(bx + 44.0, 594.0, 26.0, TEXT, 1.0, no);
         self.hit(bx, 570.0, 44.0 + wn, 48.0, Hit::Cancel);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 原仓库文件的唯一入口：ui.rs 只调用这里的函数，筛选页实现全在本文件。
+// ---------------------------------------------------------------------------
+
+pub(super) fn on_new_snap(w: &mut Workshop) {
+    w.f.metrics_asked = false;
+}
+
+pub(super) fn loading(w: &Workshop) -> bool {
+    w.f.metrics_asked && !w.snap.as_ref().is_some_and(|s| s.metrics_done)
+}
+
+pub(super) fn data_busy(w: &Workshop) -> bool {
+    loading(w)
+}
+
+pub(super) fn request_metrics(w: &mut Workshop) {
+    if !w.f.metrics_asked {
+        w.f.metrics_asked = true;
+        w.reqs.push(Req::Want("m\n".to_string()));
+        w.loading = 30;
+    }
+}
+
+pub(super) fn asks(w: &Workshop, s: &Snap) -> Vec<Ask> {
+    near(&w.v_filter, w.f.top, LIST_VIS, LIST_MARGIN, w.f.rsel)
+        .into_iter()
+        .map(|p| Ask::W(s.weapons[p].idx))
+        .collect()
+}
+
+pub(super) fn handle(w: &mut Workshop, a: Act) {
+    w.handle_filter(a);
+}
+
+pub(super) fn confirm_pending(w: &Workshop) -> bool {
+    w.f.pending.is_some()
+}
+
+pub(super) fn tick_confirm(w: &mut Workshop, dt: f32) {
+    if w.f.pending.is_some() { w.f.confirm_t += dt; } else { w.f.confirm_t = 0.0; }
+}
+
+pub(super) fn scroll_info(w: &Workshop, sc: Scroll) -> Option<(usize, usize, usize)> {
+    match sc {
+        Scroll::FResult => Some((w.f.top, LIST_VIS, w.v_filter.len())),
+        Scroll::FCond => Some((w.f.ctop, F_VIS, F_CONDS)),
+        _ => None,
+    }
+}
+
+pub(super) fn set_top(w: &mut Workshop, sc: Scroll, top: usize) -> bool {
+    match sc {
+        Scroll::FResult => { w.f.top = top; true }
+        Scroll::FCond => { w.f.ctop = top; true }
+        _ => false,
+    }
+}
+
+pub(super) fn scroll_of(h: Hit) -> Option<Scroll> {
+    match h {
+        Hit::FResult(_) => Some(Scroll::FResult),
+        Hit::FCond(_) | Hit::FEnable(_) | Hit::FStep(..) | Hit::FCmp(_) | Hit::FClear(_) => Some(Scroll::FCond),
+        _ => None,
+    }
+}
+
+pub(super) fn is_button_hit(h: Hit) -> bool {
+    matches!(
+        h,
+        Hit::FAnd | Hit::FPreview | Hit::FEnable(_) | Hit::FStep(..) | Hit::FCmp(_) | Hit::FClear(_)
+            | Hit::FClearAll | Hit::FSortBtn | Hit::FSortOrd | Hit::FSortRow(_) | Hit::FAct(_)
+    )
+}
+
+/// 筛选页自己的鼠标命中；返回 true 表示已消费，ui.rs 不再处理。
+pub(super) fn mouse(w: &mut Workshop, hit: Option<Hit>) -> bool {
+    match hit {
+        Some(Hit::Ok) => { w.handle_filter(Act { a: true, ..Act::default() }); true }
+        Some(Hit::Cancel) => { w.handle_filter(Act { b: true, ..Act::default() }); true }
+        Some(Hit::Guide(k)) if k.a => { w.mouse_guide_a(); true }
+        Some(Hit::FAnd) => { w.f.toggle_and(); true }
+        Some(Hit::FPreview) => { w.f.toggle_preview(); true }
+        Some(Hit::FCond(i)) => { w.mouse_focus_cond(i); true }
+        Some(Hit::FEnable(i)) => { w.mouse_focus_cond(i); w.f.toggle_enable(i); true }
+        Some(Hit::FStep(i, b, d)) => { w.mouse_focus_cond(i); w.filter_step(i, b, d); true }
+        Some(Hit::FCmp(i)) => { w.mouse_focus_cond(i); w.f.toggle_cmp(i); true }
+        Some(Hit::FClear(i)) => { w.mouse_focus_cond(i); w.f.clear_one(i); true }
+        Some(Hit::FClearAll) => { w.f.clear_all(); true }
+        Some(Hit::FSortBtn) => { w.f.toggle_sort_menu(); true }
+        Some(Hit::FSortOrd) => { w.f.toggle_order(); true }
+        Some(Hit::FSortRow(i)) => { w.f.pick_sort(i); true }
+        Some(Hit::FAct(i)) => { w.mouse_act_click(i); true }
+        Some(Hit::FResult(i)) => { w.mouse_result_click(i); true }
+        _ => false,
+    }
+}
+
+pub(super) fn draw(w: &mut Workshop, d: &mut Draw<'_>) {
+    w.draw_filter(d);
+}
+
+pub(super) fn title_count(w: &Workshop) -> u32 {
+    w.v_filter.len() as u32
 }
 
 #[cfg(test)]
