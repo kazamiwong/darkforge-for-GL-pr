@@ -219,12 +219,12 @@ impl Workshop {
 
     /// 一把武器的详情（「超限」页也用）
     pub(super) fn draw_wdetail_of(&mut self, d: &mut Draw, wp: &Wpn) {
-        self.draw_wdetail_at(d, wp, 630.0, 760.0, false);
+        self.draw_wdetail_at(d, wp, 630.0, 760.0, false, None);
     }
 
     /// 可指定位置的详情（筛选页用）
-    pub(super) fn draw_wdetail_at(&mut self, d: &mut Draw, wp: &Wpn, x: f32, w: f32, preview: bool) {
-        reforge_mox_filter::draw_wdetail_at(self, d, wp, x, w, preview);
+    pub(super) fn draw_wdetail_at(&mut self, d: &mut Draw, wp: &Wpn, x: f32, w: f32, preview: bool, cap: Option<[f32; 5]>) {
+        reforge_mox_filter::draw_wdetail_at(self, d, wp, x, w, preview, cap);
     }
 
     /// 原版详情那种小标题：金字 + 下面一条线

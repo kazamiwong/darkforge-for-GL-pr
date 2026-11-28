@@ -4,7 +4,7 @@ use super::reforge::{wtype_name, ELEM, STAT};
 use super::*;
 
 /// 可指定位置和宽度的武器详情（筛选页用）。
-pub(super) fn draw_wdetail_at(w: &mut Workshop, d: &mut Draw, wp: &Wpn, x: f32, width: f32, preview: bool) {
+pub(super) fn draw_wdetail_at(w: &mut Workshop, d: &mut Draw, wp: &Wpn, x: f32, width: f32, preview: bool, cap: Option<[f32; 5]>) {
     let y = 150.0;
     d.sprite("MENU_FL_MenuBase", x - 16.0, y - 8.0, width + 32.0, 830.0, 0.9);
     let l = w.lang();
@@ -62,10 +62,12 @@ pub(super) fn draw_wdetail_at(w: &mut Workshop, d: &mut Draw, wp: &Wpn, x: f32, 
     let mut by = y + 96.0;
     w.section(d, bx, by, cw, w.t("能力加成", "Attribute Scaling"));
     by += 40.0;
+    let caps = cap.unwrap_or([0.0; 5]);
     for s in 0..5 {
-        let v = if wp.cor[s] > 0 { wp.cor[s].to_string() } else { "-".to_string() };
-        let over = wp.ocap[s].is_some_and(|c| c[0] > c[2] + 1e-3);
-        row(d, bx, by, STAT[l][s], &v, if over { [240, 200, 80] } else if wp.cor[s] > 0 { TEXT } else { DIM });
+        let c = caps[s];
+        let v = if c > 0.0 { format!("{c:.1}") } else { "-".to_string() };
+        let over = wp.ocap[s].is_some_and(|o| o[3] > o[2] + 1e-3);
+        row(d, bx, by, STAT[l][s], &v, if over { [240, 200, 80] } else if c > 0.0 { TEXT } else { DIM });
         by += 30.0;
     }
     by += 16.0;

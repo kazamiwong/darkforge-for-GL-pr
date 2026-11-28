@@ -820,7 +820,7 @@ impl Workshop {
         self.bar(d, Scroll::FCond, x + w + 8.0, ly, F_ROWS * F_VIS as f32, top, F_VIS, F_CONDS);
         let ty = ly + F_ROWS * F_VIS as f32 + 10.0;
         d.text_clip(x, ty, w, 15.0, DIM, 1.0, &format!("{}/{}", self.t("武器数量", "Weapons"), n));
-        d.text_clip(x, ty + 18.0, w, 15.0, DIM, 1.0, self.t("A确认,摇杆切换选择按钮,十字键切换筛选", "A confirm, stick: buttons, D-pad: filters"));
+        d.text_clip(x, ty + 18.0, w, 15.0, DIM, 1.0, self.t("A确认,X重置,摇杆切换选择按钮,十字键切换筛选", "A confirm, X reset, stick: buttons, D-pad: filters"));
         d.text_clip(x, ty + 36.0, w, 15.0, DIM, 1.0, self.t("Enter确认,wasd切换按钮,↑↓切换筛选条目,←→切换筛选项目", "Enter confirm, WASD: buttons, ↑↓: rows, ←→: values"));
     }
 
@@ -875,7 +875,16 @@ impl Workshop {
                 shown.weight = m.p_weight;
             }
         }
-        self.draw_wdetail_at(d, &shown, x, w, self.f.preview);
+        let cap = s.metrics.get(&wp.idx)
+            .map(|m| std::array::from_fn(|i| m.cap_at(i, self.f.preview)))
+            .or_else(|| {
+                if wp.ocap.iter().any(Option::is_some) {
+                    Some(std::array::from_fn(|i| wp.ocap[i].map_or(0.0, |c| c[3])))
+                } else {
+                    None
+                }
+            });
+        self.draw_wdetail_at(d, &shown, x, w, self.f.preview, cap);
     }
 
     /// 最右侧空出来的区域：六个功能按钮从上往下 1×6 排，宽度收窄
