@@ -255,12 +255,27 @@ impl FilterState {
         ));
     }
 
+    /// 超限条件的专用日志：诊断实机上的阈值 / 比较符是否真的改到了
+    fn log_overlimit(&self, i: usize, action: &str) {
+        let Some(c) = self.conds.get(i) else { return };
+        if c.kind != Kind::Overlimit { return; }
+        crate::dlog(&format!(
+            "超限条件：{} 启用={} 比较符={} 阈值={} 副阈值={}",
+            action, c.on, if c.ge { ">=" } else { "<=" }, c.num, c.num2
+        ));
+    }
+
     pub(super) fn toggle_enable(&mut self, i: usize) {
         self.ensure();
         if let Some(c) = self.conds.get_mut(i) { c.on = !c.on; }
         self.log_phys(i, "启停");
+        self.log_overlimit(i, "启停");
     }
-    pub(super) fn toggle_cmp(&mut self, i: usize) { self.ensure(); if let Some(c) = self.conds.get_mut(i) { c.ge = !c.ge; } }
+    pub(super) fn toggle_cmp(&mut self, i: usize) {
+        self.ensure();
+        if let Some(c) = self.conds.get_mut(i) { c.ge = !c.ge; }
+        self.log_overlimit(i, "比较");
+    }
     pub(super) fn clear_one(&mut self, i: usize) {
         self.ensure();
         if let Some(c) = self.conds.get_mut(i) {
@@ -268,6 +283,7 @@ impl FilterState {
         }
         self.bound = 0;
         self.log_phys(i, "清除");
+        self.log_overlimit(i, "清除");
     }
     pub(super) fn clear_all(&mut self) {
         self.ensure();
@@ -293,6 +309,7 @@ impl FilterState {
             c.idx = c.idx.saturating_add_signed(d as isize).min(max_idx);
         }
         self.log_phys(i, "调值");
+        self.log_overlimit(i, "调值");
     }
 
     fn toggle_set(&mut self, i: usize, key: String) {
@@ -403,7 +420,7 @@ impl FilterState {
                 let pct = crate::data_mox_filter::overlimit_pct(w).round();
                 let ok = cmp(pct, c.num);
                 crate::dlog(&format!(
-                    "筛选超限：武器 {} pct={pct} 阈值={} 比较={} 结果={ok}",
+                    "筛选超限：武器 {} pct={pct} 阈值={} 比较符={} 结果={ok}",
                     w.idx, c.num, if c.ge { ">=" } else { "<=" }
                 ));
                 ok

@@ -83,11 +83,11 @@ fn local_time() -> LocalTime {
 }
 
 /// 运行日志 dll\dark_ui\dark_ui.log（每次加载重写）：加载、挂钩子、初始化、第一帧、找 dark_core 接口、开关窗口、panic。
-/// 最多 300 行（每开关一次装备工坊记两行，玩得久会写满）；写满时记一行说明，之后只记 panic（再最多 100 行），免得后面出的错看不到
+/// 最多 2000 行（诊断期间放宽，方便看筛选操作；写满时记一行说明，之后只记 panic）
 fn dlog(msg: &str) {
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
-    const MAX: usize = 300;
+    const MAX: usize = 2000;
     static LINES: AtomicUsize = AtomicUsize::new(0);
     static T0: OnceLock<Instant> = OnceLock::new();
     let panic = msg.starts_with("panic");
