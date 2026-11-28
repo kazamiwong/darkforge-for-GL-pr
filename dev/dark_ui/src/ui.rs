@@ -31,7 +31,7 @@ mod seal;
 
 pub use codex::Codex;
 use filter::{Picker, ViewKey};
-use filter_page::{FilterState, F_CONDS};
+use filter_page::FilterState;
 
 /// 一张已经能画的图
 #[derive(Clone, Copy)]
@@ -1145,6 +1145,7 @@ impl Workshop {
                 self.drag = Some(sc);
                 self.drag_to(sc, p[1]);
             }
+            Some(Hit::Guide(k)) if self.page == 6 && k.a => self.mouse_guide_a(),
             Some(Hit::Guide(k)) => self.handle(k),
             Some(Hit::PRow(i)) => self.picker_click(i),
             Some(Hit::KfBtn) => self.open_picker(),
@@ -1179,21 +1180,29 @@ impl Workshop {
             Some(Hit::QuickForge) => self.quick_reforge(),
             Some(Hit::FAnd) => self.f.toggle_and(),
             Some(Hit::FPreview) => self.f.toggle_preview(),
-            Some(Hit::FCond(i)) => self.f.csel = i.min(F_CONDS - 1),
-            Some(Hit::FEnable(i)) => self.f.toggle_enable(i),
-            Some(Hit::FStep(i, b, d)) => self.filter_step(i, b, d),
-            Some(Hit::FCmp(i)) => self.f.toggle_cmp(i),
-            Some(Hit::FClear(i)) => self.f.clear_one(i),
+            Some(Hit::FCond(i)) => self.mouse_focus_cond(i),
+            Some(Hit::FEnable(i)) => {
+                self.mouse_focus_cond(i);
+                self.f.toggle_enable(i);
+            }
+            Some(Hit::FStep(i, b, d)) => {
+                self.mouse_focus_cond(i);
+                self.filter_step(i, b, d);
+            }
+            Some(Hit::FCmp(i)) => {
+                self.mouse_focus_cond(i);
+                self.f.toggle_cmp(i);
+            }
+            Some(Hit::FClear(i)) => {
+                self.mouse_focus_cond(i);
+                self.f.clear_one(i);
+            }
             Some(Hit::FClearAll) => self.f.clear_all(),
             Some(Hit::FSortBtn) => self.f.toggle_sort_menu(),
             Some(Hit::FSortOrd) => self.f.toggle_order(),
             Some(Hit::FSortRow(i)) => self.f.pick_sort(i),
-            Some(Hit::FAct(i)) => self.filter_act_click(i),
-            Some(Hit::FResult(i)) => {
-                let again = self.f.rsel == i;
-                self.f.rsel = i;
-                if again { self.handle(Act { a: true, ..Act::default() }); }
-            }
+            Some(Hit::FAct(i)) => self.mouse_act_click(i),
+            Some(Hit::FResult(i)) => self.mouse_result_click(i),
             Some(Hit::Tab(i)) => {
                 self.filter = i;
                 self.sel = [0; 4];
@@ -1679,6 +1688,7 @@ impl Workshop {
             (5, 0) if !self.codex_has_related() => "",
             (5, 0) => self.t("相关词条", "Related"),
             (5, _) => self.t("查看", "View"),
+            (6, _) => self.t("确认", "Confirm"),
             (1..=4, 0) => self.t("选择", "Select"),
             (3, _) => self.t("刻上", "Engrave"),
             (1, _) => self.t("重铸", "Reforge"),

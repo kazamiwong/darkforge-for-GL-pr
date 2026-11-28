@@ -531,6 +531,36 @@ impl Workshop {
         self.f.step_clamped(i, bound, d, max_idx);
     }
 
+    /// 鼠标点条件行：显式把焦点落在条件区，避免沿用键盘留下的 Result / Act
+    pub(super) fn mouse_focus_cond(&mut self, i: usize) {
+        self.f.ensure();
+        self.f.csel = i.min(F_CONDS - 1);
+        self.f.focus = Focus::Cond;
+    }
+
+    /// 鼠标点结果行：一击选中结果，二击进动作区，不走通用 A
+    pub(super) fn mouse_result_click(&mut self, i: usize) {
+        let again = self.f.rsel == i;
+        self.f.rsel = i;
+        self.f.focus = if again { Focus::Act } else { Focus::Result };
+    }
+
+    /// 鼠标点右侧动作按钮
+    pub(super) fn mouse_act_click(&mut self, i: usize) {
+        self.f.focus = Focus::Act;
+        self.f.act = i;
+        self.filter_act_click(i);
+    }
+
+    /// 筛选页底部「确认」的鼠标行为：不启停条件，只在结果 / 动作区推进或执行
+    pub(super) fn mouse_guide_a(&mut self) {
+        match self.f.focus {
+            Focus::Cond => {}
+            Focus::Result => self.f.focus = Focus::Act,
+            Focus::Act => self.filter_act_click(self.f.act),
+        }
+    }
+
     /// 鼠标 / 键盘共用的按钮动作（单件静默、批量进确认框、跳转直接切页）
     pub(super) fn filter_act_click(&mut self, i: usize) {
         self.f.ensure();
@@ -892,6 +922,69 @@ mod tests {
         assert_eq!(w.f.focus, Focus::Cond);
         w.handle_filter(Act { down: true, a: true, ..Act::default() });
         assert!(w.f.csel < F_CONDS);
+    }
+
+    #[test]
+    fn mouse_guide_a_does_not_toggle_condition() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        let i = Kind::PhysB as usize;
+        w.mouse_focus_cond(i);
+        let before = w.f.conds[i].on;
+        w.mouse_guide_a();
+        assert_eq!(w.f.conds[i].on, before, "底部确认不能再启停单项筛选");
+        assert_eq!(w.f.focus, Focus::Cond);
+    }
+
+    #[test]
+    fn double_click_result_moves_to_actions_without_toggling_condition() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.refresh_views();
+        let i = Kind::PhysB as usize;
+        w.mouse_focus_cond(i);
+        let before = w.f.conds[i].on;
+        w.f.rsel = 1;
+        w.mouse_result_click(0);
+        assert_eq!(w.f.focus, Focus::Result);
+        w.mouse_result_click(0);
+        assert_eq!(w.f.focus, Focus::Act);
+        assert_eq!(w.f.conds[i].on, before, "结果行二击不能误触条件开关");
+    }
+
+    #[test]
+    fn mouse_cond_click_resets_keyboard_focus() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.f.focus = Focus::Act;
+        w.mouse_focus_cond(1);
+        assert_eq!(w.f.focus, Focus::Cond);
+        assert_eq!(w.f.csel, 1);
+        w.f.focus = Focus::Result;
+        w.mouse_focus_cond(2);
+        assert_eq!(w.f.focus, Focus::Cond);
+        assert_eq!(w.f.csel, 2);
+    }
+
+    #[test]
+    fn guide_confirm_executes_selected_action() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.refresh_views();
+        w.f.rsel = 1;
+        w.mouse_result_click(0);
+        w.mouse_result_click(0);
+        assert_eq!(w.f.focus, Focus::Act);
+        w.mouse_guide_a();
+        assert!(w.reqs.iter().any(|r| matches!(r, Req::Discard(_))));
     }
 
     #[test]
