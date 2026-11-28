@@ -1,6 +1,7 @@
 //! 本地功能：筛选页快照增量（wd / wl）解析。
 //! 原仓库 data.rs 只保留 `data_mox_filter::...` 接入点。
 use super::*;
+use crate::data::Wpn;
 
 /// 合一条增量行；返回 true 表示已处理，merge() 不再走原来的 match。
 pub(super) fn merge_line(d: &mut Snap, f: &[&str]) -> bool {
@@ -22,6 +23,14 @@ pub(super) fn merge_line(d: &mut Snap, f: &[&str]) -> bool {
     }
 }
 
+/// 每把武器自己的超限倍率：第一条 `wocap` 的超限上限相对原上限的百分比（不带 %）。
+/// 武器详情里的「超限」行和筛选页的「超限」条件共用这里，保证显示与筛选一致。
+pub(super) fn overlimit_pct(w: &Wpn) -> f32 {
+    w.ocap.iter().flatten().next().map_or(0.0, |c| {
+        if c[2] > 0.0 { (c[3] / c[2] - 1.0) * 100.0 } else { 0.0 }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -33,6 +42,14 @@ mod tests {
         assert!(s.weapons[0].locked, "wl 应该只改目标武器的锁定标记");
         assert!(!s.weapons[0].discard, "wd 0 应该清掉目标武器的弃置标记");
         assert!(!s.weapons[1].locked && !s.weapons[1].discard, "其它武器不能被动到");
+    }
+
+    #[test]
+    fn overlimit_pct_uses_first_cap_row() {
+        let mut w = Wpn::default();
+        assert_eq!(overlimit_pct(&w), 0.0, "没有超限数据时为 0");
+        w.ocap[0] = Some([100.0, 105.0, 100.0, 114.0, 1.0]);
+        assert_eq!(overlimit_pct(&w).round(), 14.0, "114 / 100 = +14%");
     }
 
     #[test]

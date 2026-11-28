@@ -5,7 +5,7 @@ use super::reforge::wtype_name;
 use super::*;
 use crate::data::Metrics;
 
-pub(super) const F_CONDS: usize = 31;
+pub(super) const F_CONDS: usize = 32;
 pub(super) const F_VIS: usize = 9;
 const F_ROWS: f32 = 56.0;
 const RESULT_VIS: usize = LIST_VIS;
@@ -54,6 +54,8 @@ fn cat_of(t: u16) -> usize {
 pub(super) enum Kind {
     #[default]
     Rarity,
+    /// 这把武器自己的超限百分比（和详情栏「超限」行同一数值）
+    Overlimit,
     Wcat,
     Wtype,
     Spec,
@@ -103,7 +105,7 @@ impl Kind {
     fn step(self) -> f32 {
         match self {
             Kind::Weight => 0.5,
-            Kind::Level => 1.0,
+            Kind::Level | Kind::Overlimit => 1.0,
             Kind::CapStr | Kind::CapDex | Kind::CapInt | Kind::CapFai | Kind::CapArc => 5.0,
             Kind::Crit | Kind::Guard | Kind::Boost => 5.0,
             Kind::SpellPower => 100.0,
@@ -115,6 +117,7 @@ impl Kind {
         let t = |zh: &str, en: &str| if l == 0 { zh } else { en }.to_string();
         match self {
             Kind::Rarity => t("稀有度", "Rarity"),
+            Kind::Overlimit => t("超限", "Overlimit"),
             Kind::Wcat => t("武器类别", "Weapon class"),
             Kind::Wtype => t("具体类型", "Weapon type"),
             Kind::Spec => t("武器词条", "Special effect"),
@@ -145,7 +148,7 @@ impl Kind {
 
 fn all_kinds() -> Vec<Kind> {
     vec![
-        Kind::Rarity, Kind::Wcat, Kind::Wtype, Kind::Spec, Kind::Assault, Kind::School, Kind::Status, Kind::Locked, Kind::Discard,
+        Kind::Rarity, Kind::Overlimit, Kind::Wcat, Kind::Wtype, Kind::Spec, Kind::Assault, Kind::School, Kind::Status, Kind::Locked, Kind::Discard,
         Kind::Weight, Kind::Level,
         Kind::PhysB, Kind::MagicB, Kind::FireB, Kind::ThunderB, Kind::HolyB,
         Kind::PhysA, Kind::MagicA, Kind::FireA, Kind::ThunderA, Kind::HolyA,
@@ -348,6 +351,7 @@ impl FilterState {
             Kind::Guard => (0..5).map(|e| if preview { m.p_guard[e] } else { m.guard[e] }).fold(0.0, f32::max),
             Kind::Boost => (if preview { m.p_boost } else { m.boost }) as f32,
             Kind::Rarity => w.rar as f32,
+            Kind::Overlimit => crate::data_mox_filter::overlimit_pct(w),
             _ => 0.0,
         }
     }
@@ -1589,5 +1593,26 @@ mod tests {
         w.handle_filter(Act { x: true, ..Act::default() });
         assert_eq!(w.f.conds[i], Cond { kind: Kind::PhysB, ..Cond::default() }, "X / Tab 应重置当前单项");
         assert_eq!(w.f.conds[Kind::Rarity as usize], other, "其它条件不受影响");
+    }
+
+    #[test]
+    fn overlimit_filter_uses_each_weapons_own_percentage() {
+        let mut s = snap();
+        s.weapons[0].ocap[0] = Some([100.0, 100.0, 100.0, 114.0, 1.0]);
+        s.weapons[1].ocap[0] = Some([100.0, 100.0, 100.0, 108.0, 1.0]);
+        let mut w = Workshop::default();
+        w.set_snap(s);
+        w.page = 6;
+        w.f.ensure();
+        w.f.conds[Kind::Overlimit as usize] = Cond {
+            kind: Kind::Overlimit,
+            on: true,
+            ge: true,
+            num: 12.0,
+            ..Cond::default()
+        };
+        w.refresh_views();
+        assert_eq!(w.v_filter.len(), 1, "只有 14% 的武器满足 >= 12");
+        assert_eq!(w.v_filter[0], 0);
     }
 }
