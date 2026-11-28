@@ -416,15 +416,7 @@ impl FilterState {
             Kind::Assault => c.idx == 0 || if m.assault { c.idx == 1 } else { c.idx == 2 },
             Kind::Locked => c.idx == 0 || if w.locked { c.idx == 1 } else { c.idx == 2 },
             Kind::Discard => c.idx == 0 || if w.discard { c.idx == 1 } else { c.idx == 2 },
-            Kind::Overlimit => {
-                let pct = crate::data_mox_filter::overlimit_pct(w).round();
-                let ok = cmp(pct, c.num);
-                crate::dlog(&format!(
-                    "筛选超限：武器 {} pct={pct} 阈值={} 比较符={} 结果={ok}",
-                    w.idx, c.num, if c.ge { ">=" } else { "<=" }
-                ));
-                ok
-            }
+            Kind::Overlimit => cmp(crate::data_mox_filter::overlimit_pct(w).round(), c.num),
             Kind::SpellPower => {
                 if m.spell <= 0.0 && m.p_spell <= 0.0 { return false; }
                 cmp(if preview { m.p_spell } else { m.spell }, c.num)
@@ -459,6 +451,16 @@ impl FilterState {
             }
             let ok = if hits.is_empty() { true } else if self.and { hits.iter().all(|x| *x) } else { hits.iter().any(|x| *x) };
             if ok { out.push(i); }
+        }
+        if self.conds.get(Kind::Overlimit as usize).is_some_and(|c| c.on) {
+            let active: Vec<String> = self.conds.iter().filter(|c| c.on).map(|c| format!("{:?}", c.kind)).collect();
+            let passed: Vec<String> = out.iter().filter_map(|&i| s.weapons.get(i))
+                .map(|w| format!("{}({})", w.idx, crate::data_mox_filter::overlimit_pct(w).round() as i32))
+                .collect();
+            crate::dlog(&format!(
+                "筛选超限结果：同时生效={} 启用条件={:?} 通过={} 武器={:?}",
+                self.and, active, out.len(), passed
+            ));
         }
         let k = self.key();
         let key = |i: usize| -> (u8, f32, i64) {
