@@ -479,9 +479,28 @@ impl Workshop {
         let down = a.down || a.nav_down;
         match self.f.focus {
             Focus::Tool => {
-                if up { self.f.tool = if self.f.tool == 0 { 4 } else { self.f.tool - 1 }; }
-                if down { self.f.tool = (self.f.tool + 1) % 5; }
-                if a.nav_right { self.f.focus = Focus::Result; }
+                if up {
+                    self.f.tool = match self.f.tool {
+                        0 => 4,
+                        4 => 2, // 全清上面是排序（倒序是排序右边的子按钮）
+                        x => x - 1,
+                    };
+                }
+                if down {
+                    match self.f.tool {
+                        4 => self.f.focus = Focus::Cond, // 全清下面是筛选单项
+                        2 => self.f.tool = 4,            // 排序下面跳过倒序，到全清
+                        x => self.f.tool = (x + 1).min(4),
+                    }
+                }
+                if self.f.focus != Focus::Tool {
+                    return;
+                }
+                if a.nav_right {
+                    if self.f.tool == 2 { self.f.tool = 3; } // 排序右边是倒序
+                    else { self.f.focus = Focus::Result; }
+                }
+                if a.nav_left && self.f.tool == 3 { self.f.tool = 2; }
                 if a.b { self.f.focus = Focus::Cond; }
                 if a.a { self.tool_click(self.f.tool); }
             }
@@ -1439,17 +1458,27 @@ mod tests {
     }
 
     #[test]
-    fn nav_up_down_walk_tool_buttons_and_wrap() {
+    fn tool_navigation_uses_visual_layout() {
         let mut w = Workshop::default();
         w.set_snap(snap());
         w.page = 6;
         w.f.ensure();
         w.f.focus = Focus::Tool;
+        w.f.tool = 4;
+        w.handle_filter(Act { nav_up: true, ..Act::default() });
+        assert_eq!(w.f.tool, 2, "全清上面是排序");
+        w.handle_filter(Act { nav_right: true, ..Act::default() });
+        assert_eq!(w.f.tool, 3, "排序右边是倒序");
+        w.handle_filter(Act { nav_left: true, ..Act::default() });
+        assert_eq!(w.f.tool, 2, "倒序左边回到排序");
+        w.handle_filter(Act { nav_down: true, ..Act::default() });
+        assert_eq!(w.f.tool, 4, "排序下面是全清");
+        w.handle_filter(Act { nav_down: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Cond, "全清下面是筛选单项");
+        w.f.focus = Focus::Tool;
         w.f.tool = 0;
         w.handle_filter(Act { nav_up: true, ..Act::default() });
-        assert_eq!(w.f.tool, 4, "第一条按钮往上应到最后一条");
-        w.handle_filter(Act { nav_down: true, ..Act::default() });
-        assert_eq!(w.f.tool, 0, "最后一条按钮往下应回到第一条");
+        assert_eq!(w.f.tool, 4, "最上面往上绕到全清");
     }
 
     #[test]
