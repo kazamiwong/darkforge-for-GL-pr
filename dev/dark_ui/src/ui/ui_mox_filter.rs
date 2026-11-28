@@ -4,6 +4,8 @@
 use super::reforge::wtype_name;
 use super::*;
 use crate::data::Metrics;
+use std::fs;
+use std::path::PathBuf;
 
 pub(super) const F_CONDS: usize = 31;
 pub(super) const F_VIS: usize = 9;
@@ -156,6 +158,162 @@ fn all_kinds() -> Vec<Kind> {
     ]
 }
 
+// 「保存筛选」预设：本批次版本固定为 1.0.0，换结构时由用户决定是否升版本。
+const PRESET_VERSION: &str = "1.0.0";
+const TIP_SECONDS: f32 = 1.5;
+
+fn preset_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(|p| PathBuf::from(p).join("EldenRing").join("DarkReforged").join("filter_preset.txt"))
+        .unwrap_or_else(|| crate::root().join("dll").join("dark_ui").join("filter_preset.txt"))
+}
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn unesc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(x) => { out.push('\\'); out.push(x); }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_bool(s: &str) -> Option<bool> {
+    match s { "0" => Some(false), "1" => Some(true), _ => None }
+}
+
+fn serialize_preset(f: &FilterState) -> String {
+    let mut s = format!(
+        "v\t{}\nand\t{}\npreview\t{}\nsort\t{}\nasc\t{}\n",
+        PRESET_VERSION, u8::from(f.and), u8::from(f.preview), f.sort, u8::from(f.asc)
+    );
+    for c in &f.conds {
+        s.push_str(&format!(
+            "cond\t{}\t{}\t{}\t{}\t{}\t{}",
+            format!("{:?}", c.kind), u8::from(c.on), u8::from(c.ge), c.num.to_bits(), c.num2.to_bits(), c.idx
+        ));
+        for v in &c.set {
+            s.push('\t');
+            s.push_str(&esc(v));
+        }
+        s.push('\n');
+    }
+    s
+}
+
+fn parse_preset(text: &str) -> Option<(bool, bool, usize, bool, Vec<Cond>)> {
+    let head = format!("v\t{PRESET_VERSION}");
+    let mut lines = text.lines();
+    if lines.next() != Some(head.as_str()) { return None; }
+    let (mut and, mut preview, mut sort, mut asc) = (false, false, 0usize, false);
+    let mut cond_fields: Vec<Vec<&str>> = Vec::new();
+    for line in lines {
+        let mut it = line.split('\t');
+        match it.next()? {
+            "and" => and = parse_bool(it.next()?)?,
+            "preview" => preview = parse_bool(it.next()?)?,
+            "sort" => sort = it.next()?.parse().ok()?,
+            "asc" => asc = parse_bool(it.next()?)?,
+            "cond" => cond_fields.push(it.collect()),
+            _ => {}
+        }
+    }
+    let mut conds: Vec<Option<Cond>> = vec![None; F_CONDS];
+    for fields in cond_fields {
+        if fields.len() < 6 { return None; }
+        let kind = all_kinds().into_iter().find(|k| format!("{:?}", k) == fields[0])?;
+        let slot = all_kinds().iter().position(|k| *k == kind)?;
+        conds[slot] = Some(Cond {
+            kind,
+            on: parse_bool(fields[1])?,
+            ge: parse_bool(fields[2])?,
+            num: f32::from_bits(fields[3].parse().ok()?),
+            num2: f32::from_bits(fields[4].parse().ok()?),
+            idx: fields[5].parse().ok()?,
+            set: fields[6..].iter().map(|x| unesc(x)).collect(),
+        });
+    }
+    if conds.iter().any(Option::is_none) { return None; }
+    Some((and, preview, sort.min(F_CONDS + 2), asc, conds.into_iter().flatten().collect()))
+}
+
+fn reset_filter_default(f: &mut FilterState) {
+    f.and = true;
+    f.preview = false;
+    f.sort = 0;
+    f.asc = false;
+    f.conds = all_kinds().into_iter().map(|kind| Cond { kind, ..Cond::default() }).collect();
+    f.csel = 0;
+    f.ctop = 0;
+    f.top = 0;
+    f.rsel = 0;
+    f.bound = 0;
+    f.sort_menu = None;
+}
+
+fn set_tip(w: &mut Workshop, ok: bool, text: String) {
+    w.filter_tip = Some((ok, text, TIP_SECONDS));
+}
+
+fn save_filter(w: &mut Workshop) {
+    w.f.ensure();
+    let path = preset_path();
+    let ok = path.parent()
+        .and_then(|p| fs::create_dir_all(p).ok())
+        .and_then(|_| fs::write(&path, serialize_preset(&w.f)).ok())
+        .is_some();
+    let msg = if ok { w.t("当前筛选已保存", "Filter saved").to_string() } else { w.t("保存筛选失败", "Failed to save filter").to_string() };
+    set_tip(w, ok, msg);
+}
+
+fn load_filter(w: &mut Workshop) {
+    let ok = fs::read_to_string(preset_path()).ok()
+        .and_then(|text| parse_preset(&text))
+        .map(|(and, preview, sort, asc, conds)| {
+            w.f.and = and;
+            w.f.preview = preview;
+            w.f.sort = sort;
+            w.f.asc = asc;
+            w.f.conds = conds;
+            w.f.csel = 0;
+            w.f.ctop = 0;
+            w.f.top = 0;
+            w.f.rsel = 0;
+            w.f.bound = 0;
+            w.f.sort_menu = None;
+        })
+        .is_some();
+    if !ok { reset_filter_default(&mut w.f); }
+    let msg = if ok { w.t("已加载筛选", "Filter loaded").to_string() }
+        else { w.t("未找到有效预设，已恢复默认筛选", "No valid preset; defaults restored").to_string() };
+    set_tip(w, ok, msg);
+    w.refresh_views();
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub(super) struct Cond {
     kind: Kind,
@@ -188,7 +346,7 @@ pub(super) struct FilterKey {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Focus {
-    /// 左栏上面 5 个按钮：同时生效 / 预览 / 排序 / 倒序 / 全清
+    /// 左栏顶部按钮：开始筛选 / 保存筛选 / 预览 / 加载筛选 / 排序 / 倒序 / 同时生效 / 全清
     Tool,
     Cond,
     Result,
@@ -217,7 +375,7 @@ pub(crate) struct FilterState {
     asc: bool,
     sort_menu: Option<usize>,
     focus: Focus,
-    /// 左栏顶部 5 个按钮的选中项（0..5）
+    /// 左栏顶部按钮的选中项（0..7）
     tool: usize,
     act: usize,
     pub(super) pending: Option<usize>,
@@ -293,7 +451,7 @@ impl FilterState {
         self.ensure();
         for c in &mut self.conds { *c = Cond { kind: c.kind, ..Cond::default() }; }
         self.bound = 0;
-        self.log_phys(Kind::PhysB as usize, "全清");
+        self.log_phys(Kind::PhysB as usize, "清除筛选");
     }
 
     /// 选项类条件的最后一个序号（0 = 不限）
@@ -514,19 +672,25 @@ impl Workshop {
         let down = a.down || a.nav_down;
         match self.f.focus {
             Focus::Tool => {
-                // 视觉顺序：5 开始筛选 / 1 预览 / 2 排序 + 3 倒序 / 0 同时生效 + 4 全清
+                // 两列视觉顺序：5 开始筛选 / 6 保存筛选；1 预览 / 7 加载筛选；2 排序 / 3 倒序；0 同时生效 / 4 全清
                 if up {
                     self.f.tool = match self.f.tool {
                         1 => 5,
-                        2 | 3 => 1,
-                        0 | 4 => 2,
+                        7 => 6,
+                        2 => 1,
+                        3 => 7,
+                        0 => 2,
+                        4 => 3,
+                        6 => 6,
                         _ => 5,
                     };
                 }
                 if down {
                     match self.f.tool {
                         5 => self.f.tool = 1,
+                        6 => self.f.tool = 7,
                         1 => self.f.tool = 2,
+                        7 => self.f.tool = 3,
                         2 => self.f.tool = 0,
                         3 => self.f.tool = 4,
                         0 | 4 => self.f.focus = Focus::Cond,
@@ -538,13 +702,17 @@ impl Workshop {
                 }
                 if a.nav_right {
                     match self.f.tool {
-                        2 => self.f.tool = 3, // 排序右边是倒序
-                        0 => self.f.tool = 4, // 同时生效右边是全清
+                        5 => self.f.tool = 6,
+                        1 => self.f.tool = 7,
+                        2 => self.f.tool = 3,
+                        0 => self.f.tool = 4,
                         _ => self.f.focus = Focus::Result,
                     }
                 }
                 if a.nav_left {
                     match self.f.tool {
+                        6 => self.f.tool = 5,
+                        7 => self.f.tool = 1,
                         3 => self.f.tool = 2,
                         4 => self.f.tool = 0,
                         _ => {}
@@ -618,15 +786,17 @@ impl Workshop {
         }
     }
 
-    /// 左栏顶部按钮的统一执行入口：5 开始筛选 / 1 预览 / 2 排序 / 3 倒序 / 0 同时生效 / 4 全清
+    /// 左栏顶部按钮的统一执行入口：5 开始筛选 / 6 保存筛选 / 1 预览 / 7 加载筛选 / 2 排序 / 3 倒序 / 0 同时生效 / 4 全清
     fn tool_click(&mut self, i: usize) {
-        match i.min(5) {
+        match i.min(7) {
             0 => self.f.toggle_and(),
             1 => self.f.toggle_preview(),
             2 => self.f.toggle_sort_menu(),
             3 => self.f.toggle_order(),
             4 => self.f.clear_all(),
             5 => self.f.confirm_metrics(),
+            6 => save_filter(self),
+            7 => load_filter(self),
             _ => {}
         }
     }
@@ -643,7 +813,7 @@ impl Workshop {
     /// 鼠标点左栏顶部按钮：显式把焦点落在 Tool 区
     pub(super) fn mouse_focus_tool(&mut self, i: usize) {
         self.f.ensure();
-        self.f.tool = i.min(5);
+        self.f.tool = i.min(7);
         self.f.focus = Focus::Tool;
     }
 
@@ -776,24 +946,33 @@ impl Workshop {
         let bx = x + 12.0;
         let by = y + 8.0;
         let gap = 0.0; // 左侧按钮行间距比上一版再收窄 10px
-        let (tf0, tf1, tf2, tf3, tf4, tf5) = (
+        let (tf0, tf1, tf2, tf3, tf4, tf5, tf6, tf7) = (
             self.f.focus == Focus::Tool && self.f.tool == 0,
             self.f.focus == Focus::Tool && self.f.tool == 1,
             self.f.focus == Focus::Tool && self.f.tool == 2,
             self.f.focus == Focus::Tool && self.f.tool == 3,
             self.f.focus == Focus::Tool && self.f.tool == 4,
             self.f.focus == Focus::Tool && self.f.tool == 5,
+            self.f.focus == Focus::Tool && self.f.tool == 6,
+            self.f.focus == Focus::Tool && self.f.tool == 7,
         );
+        let half = (bw - 8.0) / 2.0;
         let calc = if !self.f.metrics_confirmed { self.t("开始筛选", "Start filtering") }
             else if s.is_some_and(|s| !s.metrics_done) { self.t("计算中……", "Calculating…") }
             else { self.t("已计算", "Calculated") };
         let calc_on = !self.f.metrics_confirmed || !s.is_some_and(|s| s.metrics_done);
-        self.styled_btn(d, bx, by, bw, bh, calc, calc_on, tf5);
-        self.hit(bx, by, bw, bh, Hit::FCalc);
+        self.styled_btn(d, bx, by, half, bh, calc, calc_on, tf5);
+        self.hit(bx, by, half, bh, Hit::FCalc);
+        let save = self.t("保存筛选", "Save filter");
+        self.styled_btn(d, bx + half + 8.0, by, half, bh, save, true, tf6);
+        self.hit(bx + half + 8.0, by, half, bh, Hit::FSave);
         let py = by + bh + gap;
-        let prev = self.t("预览：+5 满超限", "Preview: +5 max");
-        self.styled_btn(d, bx, py, bw, bh, prev, self.f.preview, tf1);
-        self.hit(bx, py, bw, bh, Hit::FPreview);
+        let prev = self.t("预览:+5超限", "Preview +5");
+        self.styled_btn(d, bx, py, half, bh, prev, self.f.preview, tf1);
+        self.hit(bx, py, half, bh, Hit::FPreview);
+        let load = self.t("加载筛选", "Load filter");
+        self.styled_btn(d, bx + half + 8.0, py, half, bh, load, true, tf7);
+        self.hit(bx + half + 8.0, py, half, bh, Hit::FLoad);
         let (sx, sy, sw, sh) = (bx, py + bh + gap, bw, bh);
         let sort_name = if self.f.sort < F_CONDS { self.f.conds[self.f.sort].kind.label(l, codex) } else {
             [self.t("稀有度", "Rarity"), self.t("获得时间", "Acquired"), self.t("名称", "Name")][self.f.sort - F_CONDS].to_string()
@@ -806,7 +985,6 @@ impl Workshop {
         d.text_mid(sx + sw - 70.0, sy + sh / 2.0, 18.0, GOLD, 1.0, &ord);
         self.hit(sx + sw - 100.0, sy, 100.0, sh, Hit::FSortOrd);
         let cy = sy + bh + gap;
-        let half = (bw - 8.0) / 2.0;
         let on = self.f.and;
         let and_label = if on { self.t("同时生效", "All") } else { self.t("任一生效", "Any") };
         self.styled_btn(d, bx, cy, half, bh, and_label, on, tf0);
@@ -881,7 +1059,7 @@ impl Workshop {
         let ty = ly + F_ROWS * F_VIS as f32 + 10.0;
         d.text_clip(x, ty, w, 15.0, DIM, 1.0, &format!("{}/{}", self.t("武器数量", "Weapons"), n));
         d.text_clip(x, ty + 18.0, w, 15.0, DIM, 1.0, self.t("A确认,X重置,摇杆切换选择按钮,十字键切换筛选", "A confirm, X reset, stick: buttons, D-pad: filters"));
-        d.text_clip(x, ty + 36.0, w, 15.0, DIM, 1.0, self.t("Enter确认,wasd切换按钮,↑↓切换筛选条目,←→切换筛选项目", "Enter confirm, WASD: buttons, ↑↓: rows, ←→: values"));
+        d.text_clip(x, ty + 36.0, w, 15.0, DIM, 1.0, self.t("Enter确认,WASD切换按钮,↑↓切换筛选条目,←→切换筛选项目", "Enter confirm, WASD: buttons, ↑↓: rows, ←→: values"));
     }
 
     fn draw_filter_result(&mut self, d: &mut Draw, s: Option<&Snap>, l: usize) {
@@ -1098,7 +1276,7 @@ pub(super) fn scroll_of(h: Hit) -> Option<Scroll> {
 pub(super) fn is_button_hit(h: Hit) -> bool {
     matches!(
         h,
-        Hit::FCalc | Hit::FAnd | Hit::FPreview | Hit::FEnable(_) | Hit::FStep(..) | Hit::FCmp(_) | Hit::FClear(_)
+        Hit::FCalc | Hit::FSave | Hit::FLoad | Hit::FAnd | Hit::FPreview | Hit::FEnable(_) | Hit::FStep(..) | Hit::FCmp(_) | Hit::FClear(_)
             | Hit::FClearAll | Hit::FSortBtn | Hit::FSortOrd | Hit::FSortRow(_) | Hit::FAct(_)
     )
 }
@@ -1110,6 +1288,8 @@ pub(super) fn mouse(w: &mut Workshop, hit: Option<Hit>) -> bool {
         Some(Hit::Cancel) => { w.handle_filter(Act { b: true, ..Act::default() }); true }
         Some(Hit::Guide(k)) if k.a => { w.mouse_guide_a(); true }
         Some(Hit::FCalc) => { w.mouse_focus_tool(5); w.f.confirm_metrics(); true }
+        Some(Hit::FSave) => { w.mouse_focus_tool(6); save_filter(w); true }
+        Some(Hit::FLoad) => { w.mouse_focus_tool(7); load_filter(w); true }
         Some(Hit::FAnd) => { w.mouse_focus_tool(0); w.f.toggle_and(); true }
         Some(Hit::FPreview) => { w.mouse_focus_tool(1); w.f.toggle_preview(); true }
         Some(Hit::FCond(i)) => { w.mouse_focus_cond(i); true }
@@ -1531,9 +1711,7 @@ mod tests {
         w.f.focus = Focus::Tool;
         w.f.tool = 4;
         w.handle_filter(Act { nav_up: true, ..Act::default() });
-        assert_eq!(w.f.tool, 2, "全清上面是排序");
-        w.handle_filter(Act { nav_right: true, ..Act::default() });
-        assert_eq!(w.f.tool, 3, "排序右边是倒序");
+        assert_eq!(w.f.tool, 3, "全清上面是倒序");
         w.handle_filter(Act { nav_left: true, ..Act::default() });
         assert_eq!(w.f.tool, 2, "倒序左边回到排序");
         w.handle_filter(Act { nav_down: true, ..Act::default() });
@@ -1546,8 +1724,14 @@ mod tests {
         w.f.tool = 5;
         w.handle_filter(Act { nav_up: true, ..Act::default() });
         assert_eq!(w.f.tool, 5, "开始筛选在最上面，再往上不动");
+        w.handle_filter(Act { nav_right: true, ..Act::default() });
+        assert_eq!(w.f.tool, 6, "开始筛选右边是保存筛选");
         w.handle_filter(Act { nav_down: true, ..Act::default() });
-        assert_eq!(w.f.tool, 1, "开始筛选下面是预览");
+        assert_eq!(w.f.tool, 7, "保存筛选下面是加载筛选");
+        w.handle_filter(Act { nav_left: true, ..Act::default() });
+        assert_eq!(w.f.tool, 1, "加载筛选左边是预览");
+        w.handle_filter(Act { nav_up: true, ..Act::default() });
+        assert_eq!(w.f.tool, 5, "预览上面是开始筛选");
     }
 
     #[test]
@@ -1767,5 +1951,73 @@ mod tests {
         assert!(w.f.metrics_confirmed, "点开始筛选后允许计算");
         assert_eq!(w.f.tool, 5);
         assert_eq!(w.f.focus, Focus::Tool);
+    }
+
+    #[test]
+    fn preset_round_trip_keeps_filter_state() {
+        let mut f = FilterState::default();
+        f.ensure();
+        f.and = false;
+        f.preview = true;
+        f.sort = F_CONDS + 1;
+        f.asc = true;
+        let i = Kind::PhysA as usize;
+        f.conds[i].on = true;
+        f.conds[i].ge = false;
+        f.conds[i].num = 12.5;
+        f.conds[i].num2 = -1.0;
+        f.conds[i].idx = 2;
+        f.conds[i].set.push("测试\t名\\".to_string());
+        let text = serialize_preset(&f);
+        let (and, preview, sort, asc, conds) = parse_preset(&text).expect("版本正确应能解析");
+        assert!(!and && preview && asc);
+        assert_eq!(sort, F_CONDS + 1);
+        assert_eq!(conds[i].on, true);
+        assert_eq!(conds[i].ge, false);
+        assert_eq!(conds[i].num.to_bits(), 12.5f32.to_bits());
+        assert_eq!(conds[i].num2.to_bits(), (-1.0f32).to_bits());
+        assert_eq!(conds[i].idx, 2);
+        assert_eq!(conds[i].set, vec!["测试\t名\\"]);
+    }
+
+    #[test]
+    fn preset_rejects_wrong_version_and_missing_conditions() {
+        let mut f = FilterState::default();
+        f.ensure();
+        let text = serialize_preset(&f);
+        let wrong = text.replace("v\t1.0.0", "v\t2.0.0");
+        assert!(parse_preset(&wrong).is_none(), "版本不同按默认筛选");
+        let missing = text.lines().filter(|l| !l.starts_with("cond\tRarity")).collect::<Vec<_>>().join("\n");
+        assert!(parse_preset(&missing).is_none(), "条件不全按默认筛选");
+    }
+
+    #[test]
+    fn reset_filter_default_restores_expected_state() {
+        let mut f = FilterState::default();
+        f.ensure();
+        f.and = false;
+        f.preview = true;
+        f.sort = F_CONDS + 2;
+        f.asc = true;
+        f.conds[Kind::PhysB as usize].on = true;
+        reset_filter_default(&mut f);
+        assert!(f.and, "默认同时生效");
+        assert!(!f.preview);
+        assert_eq!(f.sort, 0);
+        assert!(!f.asc);
+        assert_eq!(f.conds.len(), F_CONDS);
+        assert!(!f.conds[Kind::PhysB as usize].on);
+        assert_eq!(f.csel, 0);
+        assert_eq!(f.ctop, 0);
+        assert_eq!(f.top, 0);
+        assert_eq!(f.rsel, 0);
+    }
+
+    #[test]
+    fn filter_tip_is_transient_and_separate_from_msg() {
+        let mut w = Workshop::default();
+        set_tip(&mut w, true, "当前筛选已保存".to_string());
+        assert!(matches!(&w.filter_tip, Some((true, m, t)) if m == "当前筛选已保存" && *t == 1.5));
+        assert!(w.msg.is_none(), "专用短提示不应影响 self.msg");
     }
 }

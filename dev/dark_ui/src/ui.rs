@@ -239,6 +239,8 @@ enum Hit {
     QuickForge,
     /// 筛选页
     FCalc,
+    FSave,
+    FLoad,
     FAnd,
     FPreview,
     FCond(usize),
@@ -265,6 +267,8 @@ pub struct Workshop {
     pub snap: Option<Snap>,
     /// 上一次执行的结果（成功, 文字）
     pub msg: Option<(bool, String)>,
+    /// 筛选页保存/加载的短提示（成功, 文字, 剩余秒数），不干扰 self.msg
+    pub filter_tip: Option<(bool, String, f32)>,
     /// 等 dark_core 回结果
     pub waiting: bool,
     /// 当前栏：0 来源、1 词条、2 目标、3 位置
@@ -364,6 +368,7 @@ impl Default for Workshop {
         Workshop {
             snap: None,
             msg: None,
+            filter_tip: None,
             waiting: false,
             col: 0,
             sel: [0; 4],
@@ -1283,6 +1288,12 @@ impl Workshop {
         self.s = (screen[0] / 1920.0).min(screen[1] / 1080.0);
         self.o = [(screen[0] - 1920.0 * self.s) / 2.0, (screen[1] - 1080.0 * self.s) / 2.0];
         self.confirm_t = if self.confirm { self.confirm_t + ui.io().delta_time } else { 0.0 };
+        let mut clear_tip = false;
+        if let Some((_, _, t)) = &mut self.filter_tip {
+            *t -= ui.io().delta_time;
+            clear_tip = *t <= 0.0;
+        }
+        if clear_tip { self.filter_tip = None; }
         ui_mox_filter::tick_confirm(self, ui.io().delta_time);
         self.refresh_views();
         let m = self.mouse(ui);
@@ -1772,6 +1783,9 @@ impl Workshop {
         }
         if let Some((ok, m)) = &self.msg {
             d.text_clip_mid(80.0, 1018.0, x - 120.0, 22.0, if *ok { OKC } else { ERRC }, 1.0, m);
+        }
+        if let Some((ok, m, _)) = &self.filter_tip {
+            d.text_clip(80.0, 980.0, x - 120.0, 20.0, if *ok { OKC } else { ERRC }, 1.0, m);
         }
     }
 
