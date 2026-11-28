@@ -3684,6 +3684,34 @@ fn weapon_slot_base(d: &Defs, st: &St, pgd: &PlayerGameData, k: u32) -> Option<(
     Some((pid.0, base, pid.1))
 }
 
+/// 按当前名单算出改完后的行数与真正变化的 base。
+/// 取消时先把已有 base 记进 have，再删行；否则 have 为空，会把“取消”误判成“本来没变”。
+fn discard_apply_lines(text: &str, who: &(i32, String), bases: &[u32], mark: bool) -> (Vec<String>, Vec<u32>) {
+    let (mut keep, mut have) = (Vec::new(), HashSet::new());
+    for l in text.lines().map(|l| l.trim_end_matches('\r').to_string()) {
+        if l.trim().is_empty() || l.starts_with('#') { continue; }
+        let Some((slot, b, name)) = discard_fields(&l) else { keep.push(l); continue };
+        if slot == who.0 && name == who.1 {
+            have.insert(b);
+            if !mark && bases.contains(&b) { continue; }
+        }
+        keep.push(l);
+    }
+    let changed: Vec<u32> = if mark {
+        let mut changed = Vec::new();
+        for b in bases {
+            if have.insert(*b) {
+                keep.push(discard_row(who, *b));
+                changed.push(*b);
+            }
+        }
+        changed
+    } else {
+        bases.iter().copied().filter(|b| have.contains(b)).collect()
+    };
+    (keep, changed)
+}
+
 /// 批量弃置 / 取消弃置：一次读名单、一次写回；穿着的、锁定的、不在背包里的跳过。
 pub(in crate::gear) fn discard_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), ids: &[u32], mark: bool) -> Result<([String; 2], Vec<u32>, bool), [String; 2]> {
     let e = |zh: &str, en: &str| [zh.to_string(), en.to_string()];
@@ -3702,28 +3730,7 @@ pub(in crate::gear) fn discard_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData
     }
     let mut bases: Vec<u32> = Vec::new();
     for &(_, b) in &pairs { if !bases.contains(&b) { bases.push(b); } }
-    let mut keep: Vec<String> = Vec::new();
-    let mut have = HashSet::new();
-    for l in discard_text().lines().map(|l| l.trim_end_matches('\r').to_string()) {
-        if l.trim().is_empty() || l.starts_with('#') { continue; }
-        let Some((slot, b, name)) = discard_fields(&l) else { keep.push(l); continue };
-        if slot == who.0 && name == who.1 {
-            if !mark && bases.contains(&b) { continue; }
-            have.insert(b);
-        }
-        keep.push(l);
-    }
-    let mut changed_bases: Vec<u32> = Vec::new();
-    if mark {
-        for b in &bases {
-            if have.insert(*b) {
-                keep.push(discard_row(who, *b));
-                changed_bases.push(*b);
-            }
-        }
-    } else {
-        changed_bases = bases.iter().copied().filter(|b| have.contains(b)).collect();
-    }
+    let (keep, changed_bases) = discard_apply_lines(&discard_text(), who, &bases, mark);
     if changed_bases.is_empty() {
         return Err(e("这些武器的弃置标记本来还没变", "The discard marks were already up to date"));
     }
@@ -6239,6 +6246,19 @@ mod tests {
         assert_eq!(discard_fields("2\t0\t褪色者\t240010000"), Some((2, 240010000, "褪色者")), "旧坏行也按角色+base认");
         assert_eq!(discard_keys("2\t0\t褪色者\t240010000\n", &(2, "褪色者".into())), HashSet::from([240010000]));
         assert_eq!(discard_row(&(2, "褪色者".into()), 240010000), "2\t0\t240010000\t褪色者");
+    }
+
+    #[test]
+    fn batch_discard_cancel_reports_changed_bases() {
+        let who = (2, "褪色者".to_string());
+        let text = "# 格子\t类别\t编号\t角色名\n2\t0\t240010000\t褪色者\n2\t0\t240020000\t褪色者\n3\t0\t240030000\t褪色者\n";
+        let (keep, changed) = discard_apply_lines(text, &who, &[240010000, 240020000, 240030000], false);
+        assert_eq!(changed, vec![240010000, 240020000], "只报告这个角色原本有标记的 base");
+        assert_eq!(keep, vec!["3\t0\t240030000\t褪色者"], "取消要删掉本角色对应行，保留别人");
+
+        let (keep, changed) = discard_apply_lines(text, &who, &[240010000, 240040000], true);
+        assert_eq!(changed, vec![240040000], "已标记的 base 不算变化");
+        assert!(keep.iter().any(|l| l == "2\t0\t240040000\t褪色者"));
     }
 
     #[test]
