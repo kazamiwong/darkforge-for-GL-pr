@@ -3,6 +3,8 @@
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod build_mox_filter;
+
 fn git(args: &[&str]) -> Option<String> {
     let o = Command::new("git").args(["-c", "safe.directory=*"]).args(args).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -32,8 +34,5 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
-    // 提交本身也要刷新构建号：源码没变但 HEAD / 分支引用变了，也要重跑
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    println!("cargo:rerun-if-changed=../../.git/refs");
-    println!("cargo:rerun-if-changed=../../.git/packed-refs");
+    build_mox_filter::watch_git();
 }

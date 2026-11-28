@@ -55,21 +55,17 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
-/// 接口版本（dr_ws_state 的高 16 位，界面对不上就不用）：2 = 快照带图标（2026-10-31 界面照原版商店重做）；3 = 加「重铸」页；
-/// 4 = 加「超限」页（dr_ws_overlimit、快照 ostones / wovl / wocap / aovl / acut）；5 = 加「魇印」页（dr_ws_seal、快照 nm*、提示 dr_ws_get(3)）；
-/// 6 = 加「七咒」页（快照 cur）；7 = 「魇印」「七咒」各自从赐福打开（dr_ws_state 第 1~2 位 = 入口）；
-/// 8 = 去掉提示 dr_ws_get(3)（改成原版闪烁提示，notes.rs）；9 = 「超限」页防具词条升级（dr_ws_affix、快照 aup）；
-/// 12 = 快照只有索引，明细按需要来（dr_ws_want、dr_ws_get(3)）；13 = 索引带获得顺序和词条键，want 加 s（搜索文字）；
-/// 14 = 「超限」页武器栏的弃置按钮（dr_ws_discard，快照 w 行末尾多一列弃置 0|1）；
-/// 15 = 「筛选」页（want 加 m 数值批处理、快照 w 行末尾多一列背包格位、dr_ws_discard_set / dr_ws_lock）；
-/// 16 = 筛选数值新增 ms 行（法术强度：当前 / 预览）；17 = 弃置只回增量 wd 行，不再为弃置重建快照；
-/// 18 = 锁定只回增量 wl 行（锁定时清掉的弃置也用 wd 行），不再为锁定重建快照
-const API: u32 = 18;
+#[path = "workshop_mox_filter.rs"]
+mod workshop_mox_filter;
+
+use workshop_mox_filter::API;
+
+// 接口版本（dr_ws_state 的高 16 位，界面对不上就不用）：2 = 快照带图标；3 = 重铸；4 = 超限；5 = 魇印；
+// 6 = 七咒；7 = 各自入口；8 = 去掉提示；9 = 防具词条升级；12 = 按需明细；13 = 搜索文字；
+// 14 = 弃置按钮；15 = 筛选页；16 = ms 行；17 = wd 增量；
+// 18 = 锁定只回增量 wl 行（锁定时清掉的弃置也用 wd 行），不再为锁定重建快照；API / 数值批处理常量在 workshop_mox_filter
 /// 搜索用的文字一帧算几件（第一次搜索时才算，分几帧算完不卡）
 const SEARCH_PER_TICK: usize = 32;
-/// 筛选页数值一帧最多算几把（当前 + 预览两套 weapon_info，另受每帧 1 毫秒预算限制）
-const METRIC_PER_TICK: usize = 8;
-const METRIC_BUDGET: Duration = Duration::from_millis(1);
 /// 重铸范围预览抽几次
 const PREVIEW_N: usize = 1500;
 /// 界面多久没来问就当它不在了
@@ -397,11 +393,7 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
         ]));
         let lang = ui_lang();
         let (text, patch) = match &res {
-            Ok((m, ids, now)) => {
-                let mut p = String::new();
-                for k in ids { p.push_str(&format!("wd\t{k}\t{}\n", *now as u8)); }
-                (format!("ok\t{}", m[lang]), p)
-            }
+            Ok((m, ids, now)) => (format!("ok\t{}", m[lang]), workshop_mox_filter::patch_discard(ids, *now)),
             Err(m) => (format!("err\t{}", m[lang]), String::new()),
         };
         log(&format!("装备工坊：{}", text.replace('\t', " ")));
@@ -421,12 +413,7 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
         ]));
         let lang = ui_lang();
         let (text, patch) = match &res {
-            Ok((m, ids, discard_ids)) => {
-                let mut p = String::new();
-                for k in ids { p.push_str(&format!("wl\t{k}\t{}\n", mark as u8)); }
-                for k in discard_ids { p.push_str(&format!("wd\t{k}\t0\n")); }
-                (format!("ok\t{}", m[lang]), p)
-            }
+            Ok((m, ids, discard_ids)) => (format!("ok\t{}", m[lang]), workshop_mox_filter::patch_lock(ids, discard_ids, mark)),
             Err(m) => (format!("err\t{}", m[lang]), String::new()),
         };
         log(&format!("装备工坊：{}", text.replace('\t', " ")));
@@ -1182,61 +1169,8 @@ fn status_mask(lib: &Lib, ss: &[i32; 3]) -> u8 {
     mask
 }
 
-/// 筛选页数值：当前一套 + 预览（+rmax 满超限）一套，一批最多 METRIC_PER_TICK 把 / 1 毫秒。
-/// 行格式见文件头 m；算完输出 mdone。
 fn metric_lines(d: &Defs, st: &St, pgd: &PlayerGameData, weapons: &[WRow], pos: usize, t0: Instant) -> (String, Option<usize>) {
-    let stats = [pgd.strength, pgd.dexterity, pgd.intelligence, pgd.faith, pgd.arcane];
-    let lang = ui_lang();
-    let target = d.lib.rmax.max(5);
-    let end = (pos + METRIC_PER_TICK).min(weapons.len());
-    let repo = unsafe { SoloParamRepository::instance() }.ok();
-    let mut out = String::new();
-    let mut done = pos;
-    let nums = |v: &[f32]| v.iter().map(|x| format!("{x:.1}")).collect::<Vec<_>>().join(",");
-    for r in &weapons[pos..end] {
-        let Some(repo) = repo.as_ref() else { break };
-        let Some(rec) = st.recs.get(&(0, r.k)) else { done += 1; continue };
-        let base = rec_id(&d.items, rec);
-        let level = r.pid - base;
-        let (Some(now), Some(pre)) = (
-            weapon_info(repo, base, level, stats),
-            weapon_info_capped(d, repo, rec, base, target, stats),
-        ) else { done += 1; continue };
-        let cm = cast_base(&d.lib, rec).map_or(1.0, |b| b / 100.0) * omni_mult(&d.lib, match &rec.recipe { Recipe::W { cor, .. } => cor, _ => &[0.0; 5] });
-        let cap_now = d.items.overlimit.as_ref().and_then(|o| overlimit::cap_rec(&d.lib, rec, o)).map_or([0.0; 5], |x| {
-            std::array::from_fn(|i| if matches!(&rec.recipe, Recipe::W { cor, .. } if cor[i] > 0.0) { x.2 * now.cor_rate[i] * cm as f32 } else { 0.0 })
-        });
-        let cap_pre = if d.items.overlimit.is_some() { std::array::from_fn(|i| if now.cor[i] > 0.0 { pre.cor[i] * cm as f32 } else { 0.0 }) } else { [0.0; 5] };
-        let (mut mask, mut assault) = (0u8, 0u8);
-        if let Recipe::W { st: ss, atk, .. } = &rec.recipe {
-            mask = status_mask(&d.lib, ss);
-            assault = (*atk > 0) as u8;
-        }
-        let res_names = match &rec.recipe {
-            Recipe::W { res, .. } => res.iter().filter(|&&s| s > 0).filter_map(|s| {
-                d.lib.res.iter().flat_map(|(_, x)| x.pool.iter()).find(|p| p.0 == *s).map(|p| p.2[lang].clone())
-            }).collect::<Vec<_>>().join(","),
-            _ => String::new(),
-        };
-        let spell_now = crate::spellbase::filter_spell_power(repo, base, level, stats).unwrap_or(0.0);
-        let spell_pre = crate::spellbase::filter_spell_power(repo, base, target, stats).unwrap_or(0.0);
-        out.push_str(&format!(
-            "m\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            r.k, r.slot, level,
-            nums(&now.base), nums(&now.bonus), now.crit as i32, nums(&now.guard), now.boost as i32, now.weight, nums(&cap_now),
-            nums(&pre.base), nums(&pre.bonus), pre.crit as i32, nums(&pre.guard), pre.boost as i32, pre.weight, nums(&cap_pre),
-            assault, mask, esc(&res_names)
-        ));
-        out.push_str(&format!("ms\t{}\t{:.1}\t{:.1}\n", r.k, spell_now, spell_pre));
-        done += 1;
-        if t0.elapsed() >= METRIC_BUDGET { break; }
-    }
-    if done >= weapons.len() {
-        out.push_str("mdone\n");
-        (out, None)
-    } else {
-        (out, Some(done))
-    }
+    workshop_mox_filter::metric_lines(d, st, pgd, weapons, pos, t0)
 }
 
 /// 关键词搜索用的文字（从第 pos 件起算一批）：防具 名字 + 各条词条的名字和说明，武器 名字 + 简介（补正、战技、特效）+ 说明。返回文字和下一批从哪开始（算完是 None）
