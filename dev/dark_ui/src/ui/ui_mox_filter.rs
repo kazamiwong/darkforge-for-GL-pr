@@ -168,11 +168,6 @@ fn preset_path() -> PathBuf {
         .unwrap_or_else(|| crate::root().join("dll").join("dark_ui").join("filter_preset.txt"))
 }
 
-fn legacy_preset_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .map(|p| PathBuf::from(p).join("EldenRing").join("DarkReforged").join("filter_preset.txt"))
-}
-
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -296,15 +291,8 @@ fn save_filter(w: &mut Workshop) {
 }
 
 fn load_filter(w: &mut Workshop) {
-    let new_path = preset_path();
-    let mut from_legacy = false;
-    let text = fs::read_to_string(&new_path).ok().or_else(|| {
-        let p = legacy_preset_path()?;
-        let t = fs::read_to_string(p).ok()?;
-        from_legacy = true;
-        Some(t)
-    });
-    let ok = if let Some((and, preview, sort, asc, conds)) = text.as_deref().and_then(parse_preset) {
+    let ok = if let Some((and, preview, sort, asc, conds)) = fs::read_to_string(preset_path()).ok()
+        .as_deref().and_then(parse_preset) {
         w.f.and = and;
         w.f.preview = preview;
         w.f.sort = sort;
@@ -316,12 +304,6 @@ fn load_filter(w: &mut Workshop) {
         w.f.rsel = 0;
         w.f.bound = 0;
         w.f.sort_menu = None;
-        // 旧位置的有效预设顺手迁移到「角色记录」里，之后就能一起备份。
-        if from_legacy {
-            if let Some(parent) = new_path.parent() {
-                let _ = fs::create_dir_all(parent).and_then(|_| fs::write(&new_path, text.as_deref().unwrap_or_default()));
-            }
-        }
         true
     } else {
         reset_filter_default(&mut w.f);
