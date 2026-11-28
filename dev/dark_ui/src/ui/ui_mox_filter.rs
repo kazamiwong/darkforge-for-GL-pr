@@ -399,6 +399,15 @@ impl FilterState {
             Kind::Assault => c.idx == 0 || if m.assault { c.idx == 1 } else { c.idx == 2 },
             Kind::Locked => c.idx == 0 || if w.locked { c.idx == 1 } else { c.idx == 2 },
             Kind::Discard => c.idx == 0 || if w.discard { c.idx == 1 } else { c.idx == 2 },
+            Kind::Overlimit => {
+                let pct = crate::data_mox_filter::overlimit_pct(w).round();
+                let ok = cmp(pct, c.num);
+                crate::dlog(&format!(
+                    "筛选超限：武器 {} pct={pct} 阈值={} 比较={} 结果={ok}",
+                    w.idx, c.num, if c.ge { ">=" } else { "<=" }
+                ));
+                ok
+            }
             Kind::SpellPower => {
                 if m.spell <= 0.0 && m.p_spell <= 0.0 { return false; }
                 cmp(if preview { m.p_spell } else { m.spell }, c.num)
