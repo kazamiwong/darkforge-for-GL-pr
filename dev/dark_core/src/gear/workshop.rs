@@ -58,12 +58,12 @@ use super::*;
 #[path = "workshop_mox_filter.rs"]
 mod workshop_mox_filter;
 
-use workshop_mox_filter::API;
-
 // 接口版本（dr_ws_state 的高 16 位，界面对不上就不用）：2 = 快照带图标；3 = 重铸；4 = 超限；5 = 魇印；
 // 6 = 七咒；7 = 各自入口；8 = 去掉提示；9 = 防具词条升级；12 = 按需明细；13 = 搜索文字；
 // 14 = 弃置按钮；15 = 筛选页；16 = ms 行；17 = wd 增量；
-// 18 = 锁定只回增量 wl 行（锁定时清掉的弃置也用 wd 行），不再为锁定重建快照；API / 数值批处理常量在 workshop_mox_filter
+// 18 = 锁定只回增量 wl 行（锁定时清掉的弃置也用 wd 行），不再为锁定重建快照；
+/// 对外接口版本。dark_ui 的 `data.rs` 里 `API` 必须和这个值一致；本地拆出的文件从这里取，不各写一份数值。
+pub(super) const API: u32 = 18;
 /// 搜索用的文字一帧算几件（第一次搜索时才算，分几帧算完不卡）
 const SEARCH_PER_TICK: usize = 32;
 /// 重铸范围预览抽几次

@@ -2,8 +2,7 @@
 //! 原仓库 workshop.rs 只保留 `workshop_mox_filter::...` 接入点。
 use super::*;
 
-/// 接口版本（dr_ws_state 高 16 位）：18 = 弃置/锁定只回增量。
-pub(super) const API: u32 = 18;
+// API 版本号在原仓库 workshop.rs 的 API 常量里，这里不再单独写数值。
 /// 筛选页数值一帧最多算几把（当前 + 预览两套 weapon_info，另受每帧 1 毫秒预算限制）
 pub(super) const METRIC_PER_TICK: usize = 8;
 pub(super) const METRIC_BUDGET: Duration = Duration::from_millis(1);
