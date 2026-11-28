@@ -164,8 +164,13 @@ const TIP_SECONDS: f32 = 1.5;
 
 fn preset_path() -> PathBuf {
     std::env::var_os("APPDATA")
-        .map(|p| PathBuf::from(p).join("EldenRing").join("DarkReforged").join("filter_preset.txt"))
+        .map(|p| PathBuf::from(p).join("EldenRing").join("DarkReforged").join("角色记录").join("filter_preset.txt"))
         .unwrap_or_else(|| crate::root().join("dll").join("dark_ui").join("filter_preset.txt"))
+}
+
+fn legacy_preset_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(|p| PathBuf::from(p).join("EldenRing").join("DarkReforged").join("filter_preset.txt"))
 }
 
 fn esc(s: &str) -> String {
@@ -291,23 +296,37 @@ fn save_filter(w: &mut Workshop) {
 }
 
 fn load_filter(w: &mut Workshop) {
-    let ok = fs::read_to_string(preset_path()).ok()
-        .and_then(|text| parse_preset(&text))
-        .map(|(and, preview, sort, asc, conds)| {
-            w.f.and = and;
-            w.f.preview = preview;
-            w.f.sort = sort;
-            w.f.asc = asc;
-            w.f.conds = conds;
-            w.f.csel = 0;
-            w.f.ctop = 0;
-            w.f.top = 0;
-            w.f.rsel = 0;
-            w.f.bound = 0;
-            w.f.sort_menu = None;
-        })
-        .is_some();
-    if !ok { reset_filter_default(&mut w.f); }
+    let new_path = preset_path();
+    let mut from_legacy = false;
+    let text = fs::read_to_string(&new_path).ok().or_else(|| {
+        let p = legacy_preset_path()?;
+        let t = fs::read_to_string(p).ok()?;
+        from_legacy = true;
+        Some(t)
+    });
+    let ok = if let Some((and, preview, sort, asc, conds)) = text.as_deref().and_then(parse_preset) {
+        w.f.and = and;
+        w.f.preview = preview;
+        w.f.sort = sort;
+        w.f.asc = asc;
+        w.f.conds = conds;
+        w.f.csel = 0;
+        w.f.ctop = 0;
+        w.f.top = 0;
+        w.f.rsel = 0;
+        w.f.bound = 0;
+        w.f.sort_menu = None;
+        // 旧位置的有效预设顺手迁移到「角色记录」里，之后就能一起备份。
+        if from_legacy {
+            if let Some(parent) = new_path.parent() {
+                let _ = fs::create_dir_all(parent).and_then(|_| fs::write(&new_path, text.as_deref().unwrap_or_default()));
+            }
+        }
+        true
+    } else {
+        reset_filter_default(&mut w.f);
+        false
+    };
     let msg = if ok { w.t("已加载筛选", "Filter loaded").to_string() }
         else { w.t("未找到有效预设，已恢复默认筛选", "No valid preset; defaults restored").to_string() };
     set_tip(w, ok, msg);
