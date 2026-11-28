@@ -25,7 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,7 +35,8 @@ use eldenring::cs::{
     ItemLotParam_map, PlayerGameData, ShopLineupParam, SoloParam, SoloParamRepository, WorldChrMan,
 };
 use fromsoftware_shared::FromStatic;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::core::{s, w};
 
 use crate::{dir, log};
 
@@ -3580,7 +3581,7 @@ fn discard_prune(pgd: &PlayerGameData, who: &(i32, String)) -> usize {
 
 /// 弃置 / 取消弃置一把生成武器（装备工坊「超限」页武器栏的第 4 个按钮，用户 2026-11-26）：
 /// 只写名单、不动游戏数据（规则上只影响一键出售和武器回收）。装备着的、锁定的不能弃置
-fn discard_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), k: u32) -> Result<[String; 2], [String; 2]> {
+fn discard_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), k: u32) -> Result<([String; 2], Vec<u32>, bool), [String; 2]> {
     let e = |zh: &str, en: &str| [zh.to_string(), en.to_string()];
     let Some(rec) = st.recs.get(&(0, k)) else {
         return Err(e("这不是你的生成武器", "this is not your generated armament"));
@@ -3610,10 +3611,125 @@ fn discard_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), k
     let now = discard_toggle(who, base);
     let names = [plain_name(d, rec, 0), plain_name(d, rec, 1)];
     log(&format!("弃置：武器 {k}（{}）{}（{base}）", names[0], if now { "已弃置" } else { "已取消弃置" }));
-    Ok(if now {
+    let msg = if now {
         [format!("「{}」已弃置", names[0]), format!("\"{}\" marked as discarded.", names[1])]
     } else {
         [format!("「{}」已取消弃置", names[0]), format!("\"{}\" is no longer marked as discarded.", names[1])]
+    };
+    Ok((msg, vec![k], now))
+}
+
+/// 背包里这把生成武器的 (格位, base, 参数行 id)：按配方序号找，穿着 / 不在背包里的也能拿到格位。
+fn weapon_slot_base(d: &Defs, st: &St, pgd: &PlayerGameData, k: u32) -> Option<(i32, u32, u32)> {
+    let rec = st.recs.get(&(0, k))?;
+    let base = rec_id(&d.items, rec);
+    let pid = pgd.equipment.equip_inventory_data.items_data.normal_entries().iter().enumerate().find_map(|(i, e)| {
+        let it = e.as_option()?;
+        (it.item_id.category() as u8 == INV_CAT[0] && it.quantity > 0 && it.item_id.param_id() / 10000 * 10000 == base)
+            .then_some((i as i32, it.item_id.param_id()))
+    })?;
+    Some((pid.0, base, pid.1))
+}
+
+/// 批量弃置 / 取消弃置：一次读名单、一次写回；穿着的、锁定的、不在背包里的跳过。
+pub(in crate::gear) fn discard_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), ids: &[u32], mark: bool) -> Result<([String; 2], Vec<u32>, bool), [String; 2]> {
+    let e = |zh: &str, en: &str| [zh.to_string(), en.to_string()];
+    let locked = st.who.as_ref().map(|w| locked_keys(&rec_read(LOCK_FILE).unwrap_or_default(), w)).unwrap_or_default();
+    let (eq, _) = equipped(pgd);
+    // 保留 (配方序号, base)：名单按 base 存，但界面要按武器序号更新标记；同名武器可能有多把，都要回
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    let mut skipped = 0usize;
+    for &k in ids {
+        let Some((_slot, base, pid)) = weapon_slot_base(d, st, pgd, k) else { skipped += 1; continue };
+        if eq.contains(&pid) || locked.contains(&(0, base)) { skipped += 1; continue; }
+        pairs.push((k, base));
+    }
+    if pairs.is_empty() {
+        return Err(e("没有可以弃置的武器（穿着的、锁定的不算）", "No armaments can be marked (worn and locked ones don't count)"));
+    }
+    let mut bases: Vec<u32> = Vec::new();
+    for &(_, b) in &pairs { if !bases.contains(&b) { bases.push(b); } }
+    let mut keep: Vec<String> = Vec::new();
+    let mut have = HashSet::new();
+    for l in discard_text().lines().map(|l| l.trim_end_matches('\r').to_string()) {
+        if l.trim().is_empty() || l.starts_with('#') { continue; }
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() >= 3 && f[0].parse::<i32>().ok() == Some(who.0) {
+            if let Ok(b) = f[2].parse::<u32>() {
+                if !mark && bases.contains(&b) { continue; }
+                have.insert(b);
+            }
+        }
+        keep.push(l);
+    }
+    let mut changed_bases: Vec<u32> = Vec::new();
+    if mark {
+        for b in &bases {
+            if have.insert(*b) {
+                keep.push(format!("{}\t0\t{}\t{}", who.0, who.1, b));
+                changed_bases.push(*b);
+            }
+        }
+    } else {
+        changed_bases = bases.iter().copied().filter(|b| have.contains(b)).collect();
+    }
+    if changed_bases.is_empty() {
+        return Err(e("这些武器的弃置标记本来就没变", "The discard marks were already up to date"));
+    }
+    discard_save(&keep);
+    let changed = changed_bases.len();
+    log(&format!("批量弃置：{} {} 把，跳过 {} 把", who.1, if mark { "标记" } else { "取消" }, changed));
+    let changed_ids: Vec<u32> = pairs.iter().filter(|(_, b)| changed_bases.contains(b)).map(|(k, _)| *k).collect();
+    let tail = if skipped > 0 { format!("（跳过 {} 把）", skipped) } else { String::new() };
+    let msg = if mark {
+        [format!("已弃置 {changed} 把{tail}"), format!("{changed} armaments marked as discarded{tail}")]
+    } else {
+        [format!("已取消弃置 {changed} 把{tail}"), format!("{changed} armaments unmarked{tail}")]
+    };
+    Ok((msg, changed_ids, mark))
+}
+
+static LOCK_SET_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// 调 dark_lock 的导出：它自己有内存缓存，必须让它改，不能只写文件。
+fn lock_set_call(slot: i32, base: u32, mark: bool) -> u32 {
+    type F = unsafe extern "C" fn(i32, u32, u32, u32) -> u32;
+    let mut f = LOCK_SET_FN.load(Ordering::Relaxed);
+    if f == 0 {
+        let Ok(m) = (unsafe { GetModuleHandleW(w!("dark_lock.dll")) }) else { return 0 };
+        let Some(p) = (unsafe { GetProcAddress(m, s!("dr_lock_set")) }) else { return 0 };
+        f = p as usize;
+        LOCK_SET_FN.store(f, Ordering::Relaxed);
+    }
+    let f: F = unsafe { std::mem::transmute::<usize, F>(f) };
+    unsafe { f(slot, 0, base, mark as u32) }
+}
+
+/// 批量锁定 / 取消锁定：每把都交给 dark_lock 的导出（它会顺带取消弃置），一次汇总结果。
+pub(in crate::gear) fn lock_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), ids: &[u32], mark: bool) -> Result<[String; 2], [String; 2]> {
+    let e = |zh: &str, en: &str| [zh.to_string(), en.to_string()];
+    let mut bases = HashSet::new();
+    let mut changed = 0usize;
+    let mut skipped = 0usize;
+    for &k in ids {
+        let Some((slot, base, _)) = weapon_slot_base(d, st, pgd, k) else { skipped += 1; continue };
+        if !bases.insert(base) { continue; }
+        match lock_set_call(slot, base, mark) {
+            2 => changed += 1,
+            1 => {}
+            _ => skipped += 1,
+        }
+    }
+    if changed == 0 {
+        return Err(e("没有改成锁定状态（dark_lock 没加载，或者这些武器不在背包里）", "Nothing was locked (dark_lock isn't loaded, or the armaments aren't in your inventory)"));
+    }
+    let _ = (st, who);
+    log(&format!("批量锁定：{} {} 把，跳过 {} 把", who.1, if mark { "锁上" } else { "解锁" }, skipped));
+    let tail = if skipped > 0 { format!("（跳过 {} 把）", skipped) } else { String::new() };
+    Ok(if mark {
+        [format!("已锁定 {changed} 把{tail}"), format!("{changed} armaments locked{tail}")]
+    } else {
+        [format!("已解锁 {changed} 把{tail}"), format!("{changed} armaments unlocked{tail}")]
     })
 }
 

@@ -614,6 +614,9 @@ impl ImguiRenderLoop for App {
                 ui::Req::Overlimit { cat, k, n } => api.overlimit(cat, k, n),
                 ui::Req::Affix { k, i } => api.affix(k, i),
                 ui::Req::Discard(k) => api.discard(k),
+                ui::Req::DiscardSet { ids, mark } => api.discard_set(&ids, mark),
+                ui::Req::Lock { k, mark } => api.lock(k, mark),
+                ui::Req::LockSet { ids, mark } => api.lock_set(&ids, mark),
                 ui::Req::Seal { slot, fam } => api.seal(slot, fam),
                 ui::Req::Want(t) => api.want(&t),
             }

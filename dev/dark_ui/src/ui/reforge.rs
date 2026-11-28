@@ -219,7 +219,12 @@ impl Workshop {
 
     /// 一把武器的详情（「超限」页也用）
     pub(super) fn draw_wdetail_of(&mut self, d: &mut Draw, wp: &Wpn) {
-        let (x, y, w) = (630.0, 150.0, 760.0);
+        self.draw_wdetail_at(d, wp, 630.0, 760.0);
+    }
+
+    /// 可指定位置的详情（筛选页用）
+    pub(super) fn draw_wdetail_at(&mut self, d: &mut Draw, wp: &Wpn, x: f32, w: f32) {
+        let y = 150.0;
         d.sprite("MENU_FL_MenuBase", x - 16.0, y - 8.0, w + 32.0, 830.0, 0.9);
         let l = self.lang();
         let stats = self.snap.as_ref().map_or([0; 5], |s| s.stats);
@@ -232,8 +237,9 @@ impl Workshop {
         }
         sub.push(format!("{}{:.1}", self.t("重量 ", "Weight "), wp.weight));
         d.text_clip(x + 20.0, y + 44.0, w - 40.0, 19.0, DIM, 1.0, &sub.join("  ·  "));
-        // 两栏：左 攻击力 + 防御时减伤，右 能力加成 + 必需能力值
-        let (ax, bx, cw) = (x + 16.0, x + 400.0, 340.0);
+        // 两栏：左 攻击力 + 防御时减伤，右 能力加成 + 必需能力值；列宽随面板宽度自适应（筛选页收窄后用）
+        let cw = (w - 48.0) / 2.0;
+        let (ax, bx) = (x + 16.0, x + 32.0 + cw);
         let row = |d: &mut Draw, x: f32, y: f32, label: &str, val: &str, col: [u8; 3]| {
             d.text(x + 12.0, y, 21.0, TEXT, 0.9, label);
             let vw = d.width(val, 21.0);
@@ -254,7 +260,13 @@ impl Workshop {
             ay += 30.0;
         }
         row(d, ax, ay, self.t("致命一击", "Critical"), &wp.crit.to_string(), TEXT);
-        ay += 46.0;
+        ay += 30.0;
+        // 法杖 / 圣印记 / 卡利亚魔法剑（dark_core 只给这些算 >0）：致命一击下方多一行
+        if wp.spell > 0.0 {
+            row(d, ax, ay, self.t("法术强度", "Spell power"), &format!("{:.1}", wp.spell), TEXT);
+            ay += 30.0;
+        }
+        ay += 16.0;
         self.section(d, ax, ay, cw, self.t("防御时减伤", "Guarded Damage Negation"));
         ay += 40.0;
         for e in 0..5 {

@@ -54,14 +54,24 @@ fn orb_of(held: [Option<f32>; 2]) -> f32 {
 }
 
 /// 这把武器（带强化等级的编号）的法术补正面板；不是法器 = None
-fn catalyst_panel(repo: &SoloParamRepository, pid: i32, stats: [u32; 5]) -> Option<f32> {
+pub(super) fn catalyst_panel(repo: &SoloParamRepository, pid: i32, stats: [u32; 5]) -> Option<f32> {
+    spell_panel(repo, pid, stats, false)
+}
+
+/// 筛选页「法术强度」：法杖 / 圣印记按原法器算法；卡利亚魔法剑（2530000）虽然写的是近战，也按魔力补正算面板。
+pub(super) fn filter_spell_power(repo: &SoloParamRepository, base: u32, level: u32, stats: [u32; 5]) -> Option<f32> {
+    spell_panel(repo, (base + level) as i32, stats, base == 2530000)
+}
+
+fn spell_panel(repo: &SoloParamRepository, pid: i32, stats: [u32; 5], carian_sword: bool) -> Option<f32> {
     if pid <= 0 {
         return None;
     }
     let level = (pid % 100) as u32;
     let w = repo.get::<EquipParamWeapon>(pid as u32 - level)?;
     let (sorc, inc) = (w.enable_magic(), w.enable_miracle());
-    if !sorc && !inc {
+    let force_magic = carian_sword && !sorc && !inc;
+    if !sorc && !inc && !force_magic {
         return None;
     }
     let corr = [w.correct_strength(), w.correct_agility(), w.correct_magic(), w.correct_faith(), w.correct_luck()];
@@ -79,7 +89,7 @@ fn catalyst_panel(repo: &SoloParamRepository, pid: i32, stats: [u32; 5]) -> Opti
     let dark = ae.map_or([false; 5], |a| {
         [a.is_strength_correct_by_dark(), a.is_dexterity_correct_by_dark(), a.is_magic_correct_by_dark(), a.is_faith_correct_by_dark(), a.is_luck_correct_by_dark()]
     });
-    let a = if sorc { of(w.correct_type_magic(), magic) } else { None };
+    let a = if sorc || force_magic { of(w.correct_type_magic(), magic) } else { None };
     let b = if inc { of(w.correct_type_dark(), dark) } else { None };
     a.into_iter().chain(b).reduce(f32::max)
 }

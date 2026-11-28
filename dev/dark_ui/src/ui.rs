@@ -23,6 +23,7 @@ use crate::data::{Aff, CurseRow, NmFam, Opt, Piece, Prev, Snap, Wpn, NM_SLOTS};
 mod codex;
 mod curse;
 mod filter;
+mod filter_page;
 mod overlimit;
 mod pinyin;
 mod reforge;
@@ -30,6 +31,7 @@ mod seal;
 
 pub use codex::Codex;
 use filter::{Picker, ViewKey};
+use filter_page::{FilterState, F_CONDS};
 
 /// 一张已经能画的图
 #[derive(Clone, Copy)]
@@ -67,6 +69,12 @@ pub enum Req {
     Overlimit { cat: u32, k: u32, n: u32 },
     /// 弃置 / 取消弃置一把生成武器（「超限」页武器栏第 4 个按钮，配方序号）
     Discard(u32),
+    /// 筛选页：批量弃置（mark = true）或取消弃置
+    DiscardSet { ids: Vec<u32>, mark: bool },
+    /// 筛选页：锁定 / 解锁一把
+    Lock { k: u32, mark: bool },
+    /// 筛选页：批量锁定 / 解锁
+    LockSet { ids: Vec<u32>, mark: bool },
     /// 魇印：把第 fam 种刻进第 slot 位（None = 取下）
     Seal { slot: usize, fam: Option<usize> },
     /// 防具词条升级：配方序号 k 的第 i 条
@@ -170,6 +178,8 @@ enum Scroll {
     KRow,
     KRel,
     Pick,
+    FResult,
+    FCond,
 }
 
 /// 要过的明细（换快照前不再要）
@@ -215,6 +225,20 @@ enum Hit {
     WTab(usize),
     Forge,
     QuickForge,
+    /// 筛选页
+    FAnd,
+    FPreview,
+    FCond(usize),
+    FEnable(usize),
+    FStep(usize, usize, i32),
+    FCmp(usize),
+    FClear(usize),
+    FClearAll,
+    FSortBtn,
+    FSortOrd,
+    FSortRow(usize),
+    FAct(usize),
+    FResult(usize),
     Tab(usize),
     Src(usize),
     Aff(usize),
@@ -292,8 +316,10 @@ pub struct Workshop {
     loading: u32,
     search_asked: bool,
     /// 各页的关键词（序号 = page）；词条筛选（继承 / 重铸 / 超限武器 / 超限防具）；词条筛选窗口
-    query: [String; 6],
+    query: [String; 7],
     kf: [Vec<String>; 4],
+    /// 筛选页状态（条件 / 排序 / 结果操作）
+    pub(super) f: FilterState,
     picker: Option<Picker>,
     /// 正在输入（键盘不当操作）、下一帧把焦点给输入框；手柄 / 方向键的光标在标题栏上（head_at：继承页 0 排序、1 升降序、2 词条筛选；别的页只有筛选）
     typing: bool,
@@ -310,6 +336,7 @@ pub struct Workshop {
     /// 筛选后的列表（pieces / weapons / 词条的位置）和算它们用的条件（filter.rs 的 refresh_views）；快照的代数
     v_src: Vec<usize>,
     v_wpn: Vec<usize>,
+    v_filter: Vec<usize>,
     v_ovl: Vec<usize>,
     v_k: Vec<usize>,
     view_key: Option<ViewKey>,
@@ -371,6 +398,7 @@ impl Default for Workshop {
             search_asked: false,
             query: Default::default(),
             kf: Default::default(),
+            f: FilterState::default(),
             picker: None,
             typing: false,
             focus_search: false,
@@ -383,6 +411,7 @@ impl Default for Workshop {
             tgt_rank: HashMap::new(),
             v_src: Vec::new(),
             v_wpn: Vec::new(),
+            v_filter: Vec::new(),
             v_ovl: Vec::new(),
             v_k: Vec::new(),
             view_key: None,
@@ -404,7 +433,7 @@ impl Workshop {
         match self.mode {
             1 => &[3],
             2 => &[4],
-            _ => &[5, 0, 1, 2],
+            _ => &[5, 0, 1, 2, 6],
         }
     }
 
@@ -430,6 +459,7 @@ impl Workshop {
         self.snap = Some(snap);
         self.asked.clear();
         self.search_asked = false;
+        self.f.metrics_asked = false;
         self.snap_gen += 1;
         self.refresh_views();
     }
@@ -440,14 +470,17 @@ impl Workshop {
             s.merge(text);
         }
         // 搜索文字来了列表要重算
-        if text.lines().any(|l| l.starts_with("sa\t") || l.starts_with("sw\t") || l == "sdone") {
+        // wd 是弃置标记增量：要刷新筛选结果，但快照代数不能变（数值不用重算）
+        if text.lines().any(|l| l.starts_with("wd\t") || l.starts_with("sa\t") || l.starts_with("sw\t") || l == "sdone" || l.starts_with("m\t") || l == "mdone") {
             self.snap_gen += 1;
         }
     }
 
     /// 刚要过明细（lib.rs 这几帧每帧都取结果）
     pub fn loading(&self) -> bool {
-        self.loading > 0 || (self.search_asked && !self.snap.as_ref().is_some_and(|s| s.search_done))
+        self.loading > 0
+            || (self.search_asked && !self.snap.as_ref().is_some_and(|s| s.search_done))
+            || (self.page == 6 && self.f.metrics_asked && !self.snap.as_ref().is_some_and(|s| s.metrics_done))
     }
 
     /// 这一帧用得到的明细（看得见的行，前后各留一点余量）里还没要过的，一次要齐。滚动时余量里的行先到，滚进来就已经有了
@@ -460,6 +493,11 @@ impl Workshop {
         if !self.search_asked && self.page <= 2 && !self.terms(self.page).is_empty() {
             self.search_asked = true;
             self.reqs.push(Req::Want("s\n".to_string()));
+            self.loading = 30;
+        }
+        if self.page == 6 && !self.f.metrics_asked {
+            self.f.metrics_asked = true;
+            self.reqs.push(Req::Want("m\n".to_string()));
             self.loading = 30;
         }
         let asks = self.asks();
@@ -505,6 +543,7 @@ impl Workshop {
                 let v = near(self.oview(), self.otop, LIST_VIS, LIST_MARGIN, self.osel);
                 if self.otab == 0 { v.into_iter().map(|p| Ask::W(s.weapons[p].idx)).collect() } else { v.into_iter().map(|p| Ask::A(s.pieces[p].idx)).collect() }
             }
+            6 => near(&self.v_filter, self.f.top, LIST_VIS, LIST_MARGIN, self.f.rsel).into_iter().map(|p| Ask::W(s.weapons[p].idx)).collect(),
             _ => Vec::new(),
         }
     }
@@ -812,11 +851,15 @@ impl Workshop {
         if a != Act::default() {
             self.follow = true;
         }
-        if self.waiting || self.snap.is_none() {
+        let data_busy = self.page == 6 && self.f.metrics_asked && !self.snap.as_ref().is_some_and(|s| s.metrics_done);
+        if self.waiting || data_busy || self.snap.is_none() {
             if a.b && !self.waiting {
                 self.reqs.push(Req::Close);
             }
             return;
+        }
+        if self.page == 6 {
+            return self.handle_filter(a);
         }
         if self.confirm {
             if (a.a || a.y) && self.confirm_ready() {
@@ -957,6 +1000,8 @@ impl Workshop {
             Scroll::KRow => self.codex_scroll(false),
             Scroll::KRel => self.codex_scroll(true),
             Scroll::Pick => (self.picker.as_ref().map_or(0, |p| p.top), filter::PICK_VIS, self.pick_rows().len()),
+            Scroll::FResult => (self.f.top, LIST_VIS, self.v_filter.len()),
+            Scroll::FCond => (self.f.ctop, filter_page::F_VIS, filter_page::F_CONDS),
         }
     }
 
@@ -975,6 +1020,8 @@ impl Workshop {
                     p.top = top;
                 }
             }
+            Scroll::FResult => self.f.top = top,
+            Scroll::FCond => self.f.ctop = top,
         }
     }
 
@@ -1034,7 +1081,9 @@ impl Workshop {
         let mut out = Act::default();
         let io = ui.io();
         let p = io.mouse_pos;
-        let (confirm, picker, menu) = (self.confirm, self.picker.is_some(), self.sort_menu.is_some());
+        // 筛选页的批量确认用 f.pending，也要像其它页的 self.confirm 一样挡住底层点击
+        let confirm = self.confirm || (self.page == 6 && self.f.pending.is_some());
+        let (picker, menu) = (self.picker.is_some(), self.sort_menu.is_some());
         let allowed = |h: Hit| {
             if confirm {
                 matches!(h, Hit::Ok | Hit::Cancel)
@@ -1056,7 +1105,7 @@ impl Workshop {
         }
         // hudhook 处理原始输入时把竖向滚轮放在横向上（WM_MOUSEWHEEL 那路没问题），两个都看
         let wheel = if io.mouse_wheel != 0.0 { io.mouse_wheel } else { io.mouse_wheel_h };
-        if wheel != 0.0 && !self.confirm {
+        if wheel != 0.0 && !confirm {
             if let Some(sc) = hit.and_then(scroll_of) {
                 self.wheel(sc, if wheel > 0.0 { -1 } else { 1 });
             }
@@ -1083,12 +1132,14 @@ impl Workshop {
         }
         let a = Act { a: true, ..Act::default() };
         match hit {
+            Some(Hit::Ok) if self.page == 6 => self.handle_filter(Act { a: true, ..Act::default() }),
             Some(Hit::Ok) if !self.confirm_ready() => {}
             Some(Hit::Ok) if self.page == 1 => self.reforge_go(),
             Some(Hit::Ok) if self.page == 2 => self.overlimit_go(),
             Some(Hit::Ok) => self.apply(),
+            Some(Hit::Cancel) if self.page == 6 => self.handle_filter(Act { b: true, ..Act::default() }),
             Some(Hit::Cancel) => self.confirm = false,
-            _ if self.confirm => {}
+            _ if confirm => {}
             Some(Hit::Area(_)) => {}
             Some(Hit::Bar(sc)) => {
                 self.drag = Some(sc);
@@ -1126,6 +1177,23 @@ impl Workshop {
                 self.handle_reforge(a);
             }
             Some(Hit::QuickForge) => self.quick_reforge(),
+            Some(Hit::FAnd) => self.f.toggle_and(),
+            Some(Hit::FPreview) => self.f.toggle_preview(),
+            Some(Hit::FCond(i)) => self.f.csel = i.min(F_CONDS - 1),
+            Some(Hit::FEnable(i)) => self.f.toggle_enable(i),
+            Some(Hit::FStep(i, b, d)) => self.filter_step(i, b, d),
+            Some(Hit::FCmp(i)) => self.f.toggle_cmp(i),
+            Some(Hit::FClear(i)) => self.f.clear_one(i),
+            Some(Hit::FClearAll) => self.f.clear_all(),
+            Some(Hit::FSortBtn) => self.f.toggle_sort_menu(),
+            Some(Hit::FSortOrd) => self.f.toggle_order(),
+            Some(Hit::FSortRow(i)) => self.f.pick_sort(i),
+            Some(Hit::FAct(i)) => self.filter_act_click(i),
+            Some(Hit::FResult(i)) => {
+                let again = self.f.rsel == i;
+                self.f.rsel = i;
+                if again { self.handle(Act { a: true, ..Act::default() }); }
+            }
             Some(Hit::Tab(i)) => {
                 self.filter = i;
                 self.sel = [0; 4];
@@ -1167,7 +1235,9 @@ impl Workshop {
                 d.sprite("MENU_SL_Cursor", x + (w - k) / 2.0, y + (hh - k) / 2.0, k, k, 0.45);
             }
             Hit::Tab(_) | Hit::WTab(_) | Hit::OTab(_) | Hit::KTab(_) => d.sprite("MENU_FL_Tab_Cursor", x + w / 2.0 - 42.0, y + hh / 2.0 - 36.0, 84.0, 72.0, 0.45),
-            Hit::Page(_) | Hit::Guide(_) | Hit::Ok | Hit::Cancel | Hit::KfBtn | Hit::KfClear | Hit::QClear | Hit::SortBtn | Hit::SortOrd => d.rect(x, y, w, hh, GOLD, 0.16),
+            Hit::Page(_) | Hit::Guide(_) | Hit::Ok | Hit::Cancel | Hit::KfBtn | Hit::KfClear | Hit::QClear | Hit::SortBtn | Hit::SortOrd
+            | Hit::FAnd | Hit::FPreview | Hit::FEnable(_) | Hit::FStep(..) | Hit::FCmp(_) | Hit::FClear(_) | Hit::FClearAll
+            | Hit::FSortBtn | Hit::FSortOrd | Hit::FSortRow(_) | Hit::FAct(_) => d.rect(x, y, w, hh, GOLD, 0.16),
             _ => d.sprite("MENU_FL_Cursor_Wide", x - 8.0, y + 2.0, w + 16.0, hh - 4.0, 0.35),
         }
     }
@@ -1198,6 +1268,7 @@ impl Workshop {
         self.s = (screen[0] / 1920.0).min(screen[1] / 1080.0);
         self.o = [(screen[0] - 1920.0 * self.s) / 2.0, (screen[1] - 1080.0 * self.s) / 2.0];
         self.confirm_t = if self.confirm { self.confirm_t + ui.io().delta_time } else { 0.0 };
+        if self.f.pending.is_some() { self.f.confirm_t += ui.io().delta_time; } else { self.f.confirm_t = 0.0; }
         self.refresh_views();
         let m = self.mouse(ui);
         self.handle(Act { b: act.b || m.b, ..act });
@@ -1221,7 +1292,10 @@ impl Workshop {
             d.rect(-2000.0, -2000.0, 6000.0, 6000.0, [0, 0, 0], 0.72);
             d.sprite_cover("MENU_BaseMain_01", screen, 0.96);
             self.draw_title(&mut d);
-            if self.page == 1 {
+            if self.page == 6 {
+                self.draw_filter(&mut d);
+                self.draw_guide(&mut d);
+            } else if self.page == 1 {
                 self.draw_reforge(&mut d);
                 self.draw_guide(&mut d);
                 if self.confirm {
@@ -1283,7 +1357,7 @@ impl Workshop {
             let mut x = 96.0 + tw + 30.0;
             d.glyph("KG_XboxSeries_L2", x, 60.0, 34.0);
             x += 46.0;
-            let names = [self.t("继承", "Inherit"), self.t("重铸", "Reforge"), self.t("超限", "Overlimit"), self.t("魇印", "Seals"), self.t("咒痕", "Cursemarks"), self.t("词条百科", "Codex")];
+            let names = [self.t("继承", "Inherit"), self.t("重铸", "Reforge"), self.t("超限", "Overlimit"), self.t("魇印", "Seals"), self.t("咒痕", "Cursemarks"), self.t("词条百科", "Codex"), self.t("筛选", "Filter")];
             for &i in self.pages() {
                 let name = names[i];
                 let w = d.width(name, 28.0);
@@ -1299,7 +1373,9 @@ impl Workshop {
         }
         if let Some(s) = self.snap.as_ref().filter(|_| self.page != 5) {
             // 右上角：这一页消耗的材料（继承 融锻之心、重铸 武器重铸石、超限 这一类的超限锻造石；魇印 魇火数、咒痕 反转了几道，0 不标红）
-            let (name, n, icon) = if self.page == 1 {
+            let (name, n, icon) = if self.page == 6 {
+                (self.t("结果", "Results"), self.v_filter.len() as u32, 0)
+            } else if self.page == 1 {
                 (self.t("武器重铸石", "Weapon Reforge Stone"), s.rstones, s.rstone_icon)
             } else if self.page == 4 {
                 (self.t("已反转", "Reversed"), s.curses.iter().filter(|c| c.rev && c.need > 0).count() as u32, s.shard_icons[1])
@@ -1317,7 +1393,10 @@ impl Workshop {
             d.icon(icon, 1840.0 - w - 58.0, 50.0, 50.0, 1.0);
             d.text_mid(1840.0 - w, 75.0, 26.0, if n > 0 || self.page >= 3 { TEXT } else { ERRC }, 1.0, &line);
         }
-        self.draw_search(d);
+        // 筛选页没有拼音搜索框；其它页照旧
+        if self.page != 6 {
+            self.draw_search(d);
+        }
     }
 
     // 左：部位页签 + 来源列表
@@ -1627,6 +1706,7 @@ impl Workshop {
             3 => self.t("取下", "Remove"),
             4 => "",
             5 => self.t("类别", "Category"),
+            6 => self.t("条件", "Condition"),
             _ => self.t("部位", "Slot filter"),
         };
         if !x_label.is_empty() {
@@ -1785,6 +1865,8 @@ fn scroll_of(h: Hit) -> Option<Scroll> {
         Hit::KRow(_) => Scroll::KRow,
         Hit::KRel(_) => Scroll::KRel,
         Hit::PRow(_) => Scroll::Pick,
+        Hit::FResult(_) => Scroll::FResult,
+        Hit::FCond(_) | Hit::FEnable(_) | Hit::FStep(..) | Hit::FCmp(_) | Hit::FClear(_) => Scroll::FCond,
         _ => return None,
     })
 }

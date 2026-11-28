@@ -1,0 +1,1185 @@
+//! 装备工坊「筛选」页：按数值 / 类别 / 词条筛武器，按选中条件排序，结果里弃置、锁定、跳转。
+//! 数值来自 dark_core 的 m 批处理（当前 + 预览 +5 满超限两套），没算完之前不筛、也不收操作。
+use super::reforge::wtype_name;
+use super::*;
+use crate::data::Metrics;
+
+pub(super) const F_CONDS: usize = 31;
+pub(super) const F_VIS: usize = 9;
+const F_ROWS: f32 = 56.0;
+const RESULT_VIS: usize = LIST_VIS;
+
+const STATUS_NAMES: [&str; 7] = ["出血", "中毒", "腐败", "冻伤", "睡眠", "死亡", "发狂"];
+const CAT_NAMES: [[&str; 4]; 2] = [["全部", "近战", "远程 / 法器", "盾牌"], ["All", "Melee", "Ranged / Catalysts", "Shields"]];
+const STAT_NAMES: [[&str; 5]; 2] = [["力气", "灵巧", "智力", "信仰", "感应"], ["Str", "Dex", "Int", "Fai", "Arc"]];
+const ELEM_NAMES: [[&str; 5]; 2] = [["物理", "魔力", "火", "雷", "圣"], ["Physical", "Magic", "Fire", "Lightning", "Holy"]];
+
+fn any_name(l: usize) -> String {
+    if l == 0 { "不限".into() } else { "Any".into() }
+}
+
+/// 实际词条文本：免疫力、健壮度、理智度、抗死度＋40；按清理后的名字屏蔽。
+const BLOCKED_SCHOOL: &str = "免疫力、健壮度、理智度、抗死度";
+
+/// 流派 / 常驻：去掉括号及括号内文字，并去掉 +/＋ 及其后的数值、百分号。
+fn clean_school(raw: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' | '（' => depth += 1,
+            ')' | '）' => { if depth > 0 { depth -= 1; } }
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    if let Some(p) = out.find(['+', '＋']) {
+        out.truncate(p);
+    }
+    out.trim().to_string()
+}
+
+fn school_values(m: &Metrics) -> Vec<String> {
+    m.res.iter().map(|x| clean_school(x))
+        .filter(|x| !x.is_empty() && x != BLOCKED_SCHOOL)
+        .collect()
+}
+
+fn cat_of(t: u16) -> usize {
+    match t { 50..=61 => 2, 65 | 67 | 69 | 90 => 3, _ => 1 }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(super) enum Kind {
+    #[default]
+    Rarity,
+    Wcat,
+    Wtype,
+    Spec,
+    Assault,
+    School,
+    Status,
+    Locked,
+    Discard,
+    Weight,
+    Level,
+    PhysB,
+    MagicB,
+    FireB,
+    ThunderB,
+    HolyB,
+    PhysA,
+    MagicA,
+    FireA,
+    ThunderA,
+    HolyA,
+    TotalAtk,
+    CapStr,
+    CapDex,
+    CapInt,
+    CapFai,
+    CapArc,
+    Crit,
+    SpellPower,
+    Guard,
+    Boost,
+}
+
+impl Kind {
+    fn shield_only(self) -> bool {
+        matches!(self, Kind::Crit | Kind::Guard | Kind::Boost)
+    }
+    fn category(self) -> bool {
+        matches!(self, Kind::Spec | Kind::School | Kind::Status)
+    }
+    /// 用「不限 / 选项」切换的条件，不是数值阈值
+    fn uses_idx(self) -> bool {
+        matches!(self, Kind::Rarity | Kind::Wcat | Kind::Wtype | Kind::Assault | Kind::Locked | Kind::Discard)
+    }
+    fn numeric(self) -> bool {
+        !self.category() && !self.uses_idx()
+    }
+    fn step(self) -> f32 {
+        match self {
+            Kind::Weight => 0.5,
+            Kind::Level => 1.0,
+            Kind::CapStr | Kind::CapDex | Kind::CapInt | Kind::CapFai | Kind::CapArc => 5.0,
+            Kind::Crit | Kind::Guard | Kind::Boost => 5.0,
+            Kind::SpellPower => 100.0,
+            Kind::PhysA | Kind::MagicA | Kind::FireA | Kind::ThunderA | Kind::HolyA | Kind::TotalAtk => 100.0,
+            _ => 10.0,
+        }
+    }
+    fn label(self, l: usize, _codex: &Codex) -> String {
+        let t = |zh: &str, en: &str| if l == 0 { zh } else { en }.to_string();
+        match self {
+            Kind::Rarity => t("稀有度", "Rarity"),
+            Kind::Wcat => t("武器类别", "Weapon class"),
+            Kind::Wtype => t("具体类型", "Weapon type"),
+            Kind::Spec => t("武器词条", "Special effect"),
+            Kind::Assault => t("强攻", "Assault"),
+            Kind::School => t("流派 / 常驻", "School / passive"),
+            Kind::Status => t("异常类别", "Status"),
+            Kind::Locked => t("锁定", "Locked"),
+            Kind::Discard => t("弃置", "Discarded"),
+            Kind::Weight => t("重量", "Weight"),
+            Kind::Level => t("强化等级", "Upgrade level"),
+            Kind::PhysB | Kind::PhysA => format!("{}{}", ELEM_NAMES[l][0], if matches!(self, Kind::PhysB) { t("·基础", "·base") } else { t("·加成", "·bonus") }),
+            Kind::MagicB | Kind::MagicA => format!("{}{}", ELEM_NAMES[l][1], if matches!(self, Kind::MagicB) { t("·基础", "·base") } else { t("·加成", "·bonus") }),
+            Kind::FireB | Kind::FireA => format!("{}{}", ELEM_NAMES[l][2], if matches!(self, Kind::FireB) { t("·基础", "·base") } else { t("·加成", "·bonus") }),
+            Kind::ThunderB | Kind::ThunderA => format!("{}{}", ELEM_NAMES[l][3], if matches!(self, Kind::ThunderB) { t("·基础", "·base") } else { t("·加成", "·bonus") }),
+            Kind::HolyB | Kind::HolyA => format!("{}{}", ELEM_NAMES[l][4], if matches!(self, Kind::HolyB) { t("·基础", "·base") } else { t("·加成", "·bonus") }),
+            Kind::TotalAtk => t("总攻击", "Total attack"),
+            Kind::CapStr | Kind::CapDex | Kind::CapInt | Kind::CapFai | Kind::CapArc => {
+                let i = match self { Kind::CapStr => 0, Kind::CapDex => 1, Kind::CapInt => 2, Kind::CapFai => 3, _ => 4 };
+                format!("{}{}", STAT_NAMES[l][i], t("上限", " cap"))
+            }
+            Kind::Crit => t("致命一击", "Critical"),
+            Kind::SpellPower => t("法术强度", "Spell power"),
+            Kind::Guard => t("防御减伤", "Guarded negation"),
+            Kind::Boost => t("防御强度", "Guard boost"),
+        }
+    }
+}
+
+fn all_kinds() -> Vec<Kind> {
+    vec![
+        Kind::Rarity, Kind::Wcat, Kind::Wtype, Kind::Spec, Kind::Assault, Kind::School, Kind::Status, Kind::Locked, Kind::Discard,
+        Kind::Weight, Kind::Level,
+        Kind::PhysB, Kind::MagicB, Kind::FireB, Kind::ThunderB, Kind::HolyB,
+        Kind::PhysA, Kind::MagicA, Kind::FireA, Kind::ThunderA, Kind::HolyA,
+        Kind::TotalAtk,
+        Kind::CapStr, Kind::CapDex, Kind::CapInt, Kind::CapFai, Kind::CapArc,
+        Kind::Crit, Kind::SpellPower, Kind::Guard, Kind::Boost,
+    ]
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub(super) struct Cond {
+    kind: Kind,
+    on: bool,
+    ge: bool,
+    /// 主阈值（左）
+    num: f32,
+    /// 副阈值（右，-1 = 没填）
+    num2: f32,
+    /// 多选项（词条、流派、异常）
+    set: Vec<String>,
+    /// 单选项（稀有度、类别、具体类型等）
+    idx: usize,
+}
+
+impl Default for Cond {
+    fn default() -> Self {
+        Cond { kind: Kind::Rarity, on: false, ge: true, num: 0.0, num2: -1.0, set: Vec::new(), idx: 0 }
+    }
+}
+
+#[derive(Clone, PartialEq, Default, Debug)]
+pub(super) struct FilterKey {
+    and: bool,
+    preview: bool,
+    conds: Vec<Cond>,
+    sort: usize,
+    asc: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Focus {
+    Cond,
+    Result,
+    Act,
+}
+
+impl Default for Focus {
+    fn default() -> Self { Focus::Cond }
+}
+
+#[derive(Default)]
+pub(crate) struct FilterState {
+    and: bool,
+
+    preview: bool,
+    conds: Vec<Cond>,
+    /// 条件行选中（0..F_CONDS）
+    pub(super) csel: usize,
+    pub(super) ctop: usize,
+    /// 当前编辑的数值绑定：0 左、1 右
+    pub(super) bound: usize,
+    /// 结果列表选中
+    pub(super) rsel: usize,
+    pub(super) top: usize,
+    sort: usize,
+    asc: bool,
+    sort_menu: Option<usize>,
+    focus: Focus,
+    act: usize,
+    pub(super) pending: Option<usize>,
+    pub(super) confirm_t: f32,
+    pub(super) metrics_asked: bool,
+}
+
+impl FilterState {
+    pub(super) fn key(&self) -> FilterKey {
+        FilterKey { and: self.and, preview: self.preview, conds: self.conds.clone(), sort: self.sort, asc: self.asc }
+    }
+
+    fn ensure(&mut self) {
+        if self.conds.len() != F_CONDS {
+            self.and = true;
+            self.conds = all_kinds().into_iter().map(|kind| Cond { kind, ..Cond::default() }).collect();
+        }
+    }
+
+    pub(super) fn toggle_and(&mut self) {
+        self.and = !self.and;
+        crate::dlog(&format!("筛选：同时生效 {}", if self.and { "开" } else { "关（任一）" }));
+    }
+    pub(super) fn toggle_preview(&mut self) { self.preview = !self.preview; }
+
+    /// 物理基础条件的专属日志；放在状态修改函数里，鼠标和键盘 / 手柄都能记到。
+    fn log_phys(&self, i: usize, action: &str) {
+        let Some(c) = self.conds.get(i) else { return };
+        if c.kind != Kind::PhysB { return; }
+        crate::dlog(&format!(
+            "筛选：物理基础 {} 启用{} 基础{} 加成{}",
+            action, c.on, c.num, c.num2
+        ));
+    }
+
+    pub(super) fn toggle_enable(&mut self, i: usize) {
+        self.ensure();
+        if let Some(c) = self.conds.get_mut(i) { c.on = !c.on; }
+        self.log_phys(i, "启停");
+    }
+    pub(super) fn toggle_cmp(&mut self, i: usize) { self.ensure(); if let Some(c) = self.conds.get_mut(i) { c.ge = !c.ge; } }
+    pub(super) fn clear_one(&mut self, i: usize) {
+        self.ensure();
+        if let Some(c) = self.conds.get_mut(i) {
+            *c = Cond { kind: c.kind, ..Cond::default() };
+        }
+        self.bound = 0;
+        self.log_phys(i, "清除");
+    }
+    pub(super) fn clear_all(&mut self) {
+        self.ensure();
+        for c in &mut self.conds { *c = Cond { kind: c.kind, ..Cond::default() }; }
+        self.bound = 0;
+        self.log_phys(Kind::PhysB as usize, "全清");
+    }
+
+    /// 选项类条件的最后一个序号（0 = 不限）
+    pub(super) fn max_idx(&self, i: usize, s: Option<&Snap>, l: usize, codex: &Codex) -> usize {
+        if self.conds.get(i).is_none() { return 0; }
+        self.choices(i, s, l, codex).len().saturating_sub(1)
+    }
+
+    pub(super) fn step_clamped(&mut self, i: usize, bound: usize, d: i32, max_idx: usize) {
+        self.ensure();
+        let Some(c) = self.conds.get_mut(i) else { return };
+        if c.kind.numeric() {
+            let top = if c.kind == Kind::Level { 5.0 } else { f32::MAX };
+            if bound == 0 { c.num = (c.num + d as f32 * c.kind.step()).clamp(0.0, top); }
+            else { c.num2 = (c.num2 + d as f32 * c.kind.step()).clamp(0.0, top); }
+        } else {
+            c.idx = c.idx.saturating_add_signed(d as isize).min(max_idx);
+        }
+        self.log_phys(i, "调值");
+    }
+
+    fn toggle_set(&mut self, i: usize, key: String) {
+        self.ensure();
+        let Some(c) = self.conds.get_mut(i) else { return };
+        if let Some(p) = c.set.iter().position(|x| x == &key) { c.set.remove(p); }
+        else { c.set.push(key); }
+    }
+
+    pub(super) fn toggle_sort_menu(&mut self) { self.sort_menu = if self.sort_menu.is_some() { None } else { Some(self.sort.min(F_CONDS + 2)) }; }
+    pub(super) fn toggle_order(&mut self) { self.asc = !self.asc; self.sort_menu = None; }
+    pub(super) fn pick_sort(&mut self, i: usize) { self.sort = i.min(F_CONDS + 2); self.sort_menu = None; }
+    pub(super) fn use_sel_as_sort(&mut self) { self.sort = self.csel.min(F_CONDS - 1); }
+
+    fn choices(&self, i: usize, s: Option<&Snap>, l: usize, _codex: &Codex) -> Vec<String> {
+        let Some(c) = self.conds.get(i) else { return Vec::new() };
+        match c.kind {
+            Kind::Rarity => std::iter::once(any_name(l)).chain(RAR_NAME[l].iter().map(|x| x.to_string())).collect(),
+            Kind::Wcat => std::iter::once(any_name(l)).chain(CAT_NAMES[l].iter().map(|x| x.to_string())).collect(),
+            Kind::Wtype => {
+                let mut v: Vec<u16> = s.map(|s| s.weapons.iter().map(|w| w.wtype).collect()).unwrap_or_default();
+                v.sort_unstable(); v.dedup();
+                std::iter::once(any_name(l)).chain(v.into_iter().map(|t| wtype_name(t, l).to_string())).collect()
+            }
+            Kind::Assault => vec![any_name(l), if l == 0 { "是".into() } else { "Yes".into() }, if l == 0 { "否".into() } else { "No".into() }],
+            Kind::Spec => {
+                let mut v: Vec<String> = s.map(|s| s.weapons.iter().filter(|w| !w.spec.is_empty()).map(|w| w.spec.clone()).collect()).unwrap_or_default();
+                v.sort(); v.dedup(); v
+            }
+            Kind::School => {
+                let mut v: Vec<String> = s.map(|s| s.metrics.values().flat_map(school_values).collect()).unwrap_or_default();
+                v.sort(); v.dedup(); v
+            }
+            Kind::Status => STATUS_NAMES.iter().map(|x| x.to_string()).collect(),
+            Kind::Locked | Kind::Discard => vec![
+                if l == 0 { "不限".into() } else { "Any".into() },
+                if l == 0 { "是".into() } else { "Yes".into() },
+                if l == 0 { "否".into() } else { "No".into() },
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    fn value_of(&self, c: &Cond, w: &Wpn, m: &Metrics, preview: bool, _l: usize) -> f32 {
+        let atk = |e: usize| { let (b, a) = m.atk(e, preview); (b, a) };
+        match c.kind {
+            Kind::Weight => if preview { m.p_weight } else { m.weight },
+            Kind::Level => m.level_at(preview, 5) as f32,
+            Kind::PhysB => atk(0).0, Kind::MagicB => atk(1).0, Kind::FireB => atk(2).0, Kind::ThunderB => atk(3).0, Kind::HolyB => atk(4).0,
+            Kind::PhysA => atk(0).1, Kind::MagicA => atk(1).1, Kind::FireA => atk(2).1, Kind::ThunderA => atk(3).1, Kind::HolyA => atk(4).1,
+            Kind::TotalAtk => (0..5).map(|e| atk(e).0 + atk(e).1).sum(),
+            Kind::CapStr => m.cap_at(0, preview), Kind::CapDex => m.cap_at(1, preview), Kind::CapInt => m.cap_at(2, preview),
+            Kind::CapFai => m.cap_at(3, preview), Kind::CapArc => m.cap_at(4, preview),
+            Kind::Crit => (if preview { m.p_crit } else { m.crit }) as f32,
+            Kind::SpellPower => if preview { m.p_spell } else { m.spell },
+            Kind::Guard => (0..5).map(|e| if preview { m.p_guard[e] } else { m.guard[e] }).fold(0.0, f32::max),
+            Kind::Boost => (if preview { m.p_boost } else { m.boost }) as f32,
+            Kind::Rarity => w.rar as f32,
+            _ => 0.0,
+        }
+    }
+
+    fn matches(&self, c: &Cond, s: &Snap, w: &Wpn, m: &Metrics, preview: bool, l: usize, _codex: &Codex) -> bool {
+        if c.kind.shield_only() && cat_of(w.wtype) != 3 { return false; }
+        let cmp = |v: f32, n: f32| if c.ge { v >= n } else { v <= n };
+        if c.kind.category() {
+            return match c.kind {
+                Kind::Spec => {
+                    let mut v: Vec<String> = s.weapons.iter().filter(|x| !x.spec.is_empty()).map(|x| x.spec.clone()).collect();
+                    v.sort(); v.dedup();
+                    v.get(c.idx.min(v.len().saturating_sub(1))).is_some_and(|k| w.spec == *k)
+                }
+                Kind::School => {
+                    let vals = school_values(m);
+                    if !c.set.is_empty() { return c.set.iter().any(|k| vals.contains(k)); }
+                    let mut v: Vec<String> = s.metrics.values().flat_map(school_values).collect();
+                    v.sort(); v.dedup();
+                    v.get(c.idx.min(v.len().saturating_sub(1))).is_some_and(|k| vals.contains(k))
+                }
+                Kind::Status => {
+                    if !c.set.is_empty() {
+                        return c.set.iter().any(|k| {
+                            STATUS_NAMES.iter().position(|n| n == k)
+                                .is_some_and(|i| (m.status & (1 << i)) != 0)
+                        });
+                    }
+                    let i = c.idx.min(STATUS_NAMES.len().saturating_sub(1));
+                    (m.status & (1 << i)) != 0
+                }
+                _ => true,
+            };
+        }
+        match c.kind {
+            Kind::Rarity => c.idx == 0 || w.rar.min(3) + 1 == c.idx,
+            Kind::Wcat => c.idx <= 1 || cat_of(w.wtype) + 1 == c.idx,
+            Kind::Wtype => {
+                if c.idx == 0 { true } else {
+                    let mut types: Vec<u16> = s.weapons.iter().map(|x| x.wtype).collect();
+                    types.sort_unstable(); types.dedup();
+                    types.get(c.idx - 1).is_some_and(|&t| t == w.wtype)
+                }
+            }
+            Kind::Assault => c.idx == 0 || if m.assault { c.idx == 1 } else { c.idx == 2 },
+            Kind::Locked => c.idx == 0 || if w.locked { c.idx == 1 } else { c.idx == 2 },
+            Kind::Discard => c.idx == 0 || if w.discard { c.idx == 1 } else { c.idx == 2 },
+            Kind::SpellPower => {
+                if m.spell <= 0.0 && m.p_spell <= 0.0 { return false; }
+                cmp(if preview { m.p_spell } else { m.spell }, c.num)
+            }
+            _ => {
+                let v = self.value_of(c, w, m, preview, l);
+                if cmp(v, c.num) { return true; }
+                c.num2 >= 0.0 && match c.kind {
+                    Kind::PhysB => cmp(m.atk(0, preview).1, c.num2),
+                    Kind::MagicB => cmp(m.atk(1, preview).1, c.num2),
+                    Kind::FireB => cmp(m.atk(2, preview).1, c.num2),
+                    Kind::ThunderB => cmp(m.atk(3, preview).1, c.num2),
+                    Kind::HolyB => cmp(m.atk(4, preview).1, c.num2),
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    pub(super) fn apply(&mut self, snap: Option<&Snap>, out: &mut Vec<usize>) {
+        out.clear();
+        let Some(s) = snap else { return };
+        if !s.metrics_done { return; }
+        self.ensure();
+        let l = s.lang.min(1);
+        let codex = Codex::default();
+        for (i, w) in s.weapons.iter().enumerate() {
+            let Some(m) = s.metrics.get(&w.idx) else { continue };
+            let mut hits: Vec<bool> = Vec::new();
+            for c in &self.conds {
+                if c.on { hits.push(self.matches(c, s, w, m, self.preview, l, &codex)); }
+            }
+            let ok = if hits.is_empty() { true } else if self.and { hits.iter().all(|x| *x) } else { hits.iter().any(|x| *x) };
+            if ok { out.push(i); }
+        }
+        let k = self.key();
+        let key = |i: usize| -> (u8, f32, i64) {
+            let (Some(w), Some(m)) = (s.weapons.get(i), s.metrics.get(&s.weapons[i].idx)) else { return (0, 0.0, 0) };
+            match k.sort {
+                x if x < F_CONDS => (0, self.value_of(&k.conds[x], w, m, k.preview, l), w.sort as i64),
+                x if x == F_CONDS => (0, w.rar as f32, w.sort as i64),
+                x if x == F_CONDS + 1 => (0, 0.0, w.sort as i64),
+                _ => (0, 0.0, 0),
+            }
+        };
+        out.sort_by(|&a, &b| {
+            let (_ka, va, sa) = key(a);
+            let (_kb, vb, sb) = key(b);
+            let ord = va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal);
+            let ord = if k.asc { ord } else { ord.reverse() };
+            ord.then(sa.cmp(&sb))
+        });
+    }
+}
+
+impl Workshop {
+    pub(super) fn handle_filter(&mut self, a: Act) {
+        self.f.ensure();
+        if self.f.pending.is_some() {
+            if (a.a || a.y) && self.f.confirm_t >= CONFIRM_GUARD { self.filter_confirm_go(); }
+            else if a.b { self.f.pending = None; }
+            return;
+        }
+        if let Some(cur) = self.f.sort_menu {
+            if a.up { self.f.sort_menu = Some(cur.saturating_sub(1)); }
+            else if a.down { self.f.sort_menu = Some((cur + 1).min(F_CONDS + 2)); }
+            else if a.a { self.f.pick_sort(cur); }
+            else if a.b { self.f.sort_menu = None; }
+            return;
+        }
+        if a.lt || a.rt {
+            let ps = self.pages();
+            let i = ps.iter().position(|&p| p == self.page).unwrap_or(0);
+            self.page = ps[if a.rt { (i + 1) % ps.len() } else { (i + ps.len() - 1) % ps.len() }];
+            return;
+        }
+        if a.filter { self.f.use_sel_as_sort(); return; }
+        match self.f.focus {
+            Focus::Cond => {
+                let csel = self.f.csel.min(F_CONDS - 1);
+                self.f.csel = csel;
+                if a.up { self.f.csel = self.f.csel.saturating_sub(1); }
+                if a.down { self.f.csel = (self.f.csel + 1).min(F_CONDS - 1); }
+                let l = self.lang().min(1);
+                let max_idx = self.f.max_idx(csel, self.snap.as_ref(), l, &self.codex);
+                if a.left { self.f.bound = 0; self.f.step_clamped(self.f.csel, 0, -1, max_idx); }
+                if a.right { self.f.bound = 0; self.f.step_clamped(self.f.csel, 0, 1, max_idx); }
+                if a.lb { self.f.bound = 1; self.f.step_clamped(self.f.csel, 1, -1, max_idx); }
+                if a.rb { self.f.bound = 1; self.f.step_clamped(self.f.csel, 1, 1, max_idx); }
+                if a.b { self.reqs.push(Req::Close); return; }
+                if a.a {
+                    let kind = self.f.conds.get(self.f.csel).map(|c| c.kind);
+                    if let Some(kind) = kind {
+                        if kind.category() && kind != Kind::Spec {
+                            let choices = self.f.choices(self.f.csel, self.snap.as_ref(), self.lang().min(1), &self.codex);
+                            let idx = self.f.conds.get(self.f.csel).map_or(0, |c| c.idx).min(choices.len().saturating_sub(1));
+                            if let Some(key) = choices.get(idx).cloned() {
+                                if idx == 0 {
+                                    self.f.clear_one(self.f.csel);
+                                } else {
+                                    self.f.toggle_set(self.f.csel, key);
+                                    if let Some(c) = self.f.conds.get_mut(self.f.csel) { c.on = true; }
+                                }
+                            }
+                        } else {
+                            self.f.toggle_enable(self.f.csel);
+                        }
+                    }
+                }
+                if a.x { self.f.clear_one(self.f.csel); }
+                if a.y { self.f.clear_all(); }
+            }
+            Focus::Result => {
+                let n = self.v_filter.len();
+                self.f.rsel = self.f.rsel.min(n.saturating_sub(1));
+                if a.up { self.f.rsel = self.f.rsel.saturating_sub(1); }
+                if a.down { self.f.rsel = (self.f.rsel + 1).min(n.saturating_sub(1)); }
+                if a.a || a.right { self.f.focus = Focus::Act; }
+                if a.b { self.f.focus = Focus::Cond; }
+            }
+            Focus::Act => {
+                // 1×6 纵排：上下就是上一项 / 下一项，左右也顺着走
+                if a.up { self.f.act = if self.f.act == 0 { 5 } else { self.f.act - 1 }; }
+                if a.down { self.f.act = (self.f.act + 1) % 6; }
+                if a.left { self.f.act = if self.f.act == 0 { 5 } else { self.f.act - 1 }; }
+                if a.right { self.f.act = (self.f.act + 1) % 6; }
+                if a.a { self.filter_act_click(self.f.act); }
+                if a.b { self.f.focus = Focus::Result; }
+            }
+        }
+    }
+
+    /// 鼠标点击 +/− 时的统一入口：选项类条件限制在有效数量内
+    pub(super) fn filter_step(&mut self, i: usize, bound: usize, d: i32) {
+        let l = self.lang().min(1);
+        let max_idx = self.f.max_idx(i.min(F_CONDS - 1), self.snap.as_ref(), l, &self.codex);
+        self.f.csel = i.min(F_CONDS - 1);
+        self.f.bound = bound;
+        self.f.step_clamped(i, bound, d, max_idx);
+    }
+
+    /// 鼠标 / 键盘共用的按钮动作（单件静默、批量进确认框、跳转直接切页）
+    pub(super) fn filter_act_click(&mut self, i: usize) {
+        self.f.ensure();
+        let Some(s) = self.snap.as_ref() else { return };
+        let Some(&pos) = self.v_filter.get(self.f.rsel) else { return };
+        let Some(w) = s.weapons.get(pos).cloned() else { return };
+        match i {
+            0 => self.reqs.push(Req::Discard(w.idx)),
+            1 => self.f.pending = Some(1),
+            2 => self.reqs.push(Req::Lock { k: w.idx, mark: !w.locked }),
+            3 => self.f.pending = Some(3),
+            4 => {
+                self.page = 1;
+                self.rfilter = 0;
+                self.query[1].clear();
+                self.kf[1].clear();
+                self.rsel = 0;
+                self.rtop = 0;
+                self.rcol = 0;
+                self.refresh_views();
+                let target = self.v_wpn.iter().position(|&x| x == pos).unwrap_or(0);
+                self.rsel = target;
+            }
+            5 => {
+                self.page = 2;
+                self.otab = 0;
+                self.query[2].clear();
+                self.kf[2].clear();
+                self.kf[3].clear();
+                self.osel = 0;
+                self.otop = 0;
+                self.ocol = 0;
+                self.refresh_views();
+                let target = self.v_ovl.iter().position(|&x| x == pos).unwrap_or(0);
+                self.osel = target;
+            }
+            _ => return,
+        }
+        // 批量按钮只是弹出确认框，不是正在处理请求：这里不能进 waiting，
+        // 否则 mouse()/handle() 会在点击「确定」「取消」前直接返回，弹窗就卡死。
+        if i <= 3 && self.f.pending.is_none() {
+            self.waiting = true;
+            self.msg = Some((true, self.t("处理中……", "Working…").to_string()));
+        }
+    }
+
+    fn filter_confirm_go(&mut self) {
+        let Some(act) = self.f.pending.take() else { return };
+        self.f.confirm_t = 0.0;
+        let Some(s) = self.snap.as_ref() else { return };
+        let ids: Vec<u32> = self.v_filter.iter().filter_map(|&i| s.weapons.get(i).map(|w| w.idx)).collect();
+        if ids.is_empty() { return; }
+        match act {
+            1 => {
+                let mark = ids.iter().filter_map(|k| s.weapons.iter().find(|w| w.idx == *k)).any(|w| !w.discard);
+                self.reqs.push(Req::DiscardSet { ids, mark });
+            }
+            3 => {
+                let mark = ids.iter().filter_map(|k| s.weapons.iter().find(|w| w.idx == *k)).any(|w| !w.locked);
+                self.reqs.push(Req::LockSet { ids, mark });
+            }
+            _ => {}
+        }
+        self.waiting = true;
+        self.msg = Some((true, self.t("处理中……", "Working…").to_string()));
+    }
+
+    pub(super) fn draw_filter(&mut self, d: &mut Draw) {
+        self.f.ensure();
+        let l = self.lang().min(1);
+        let codex = std::mem::take(&mut self.codex);
+        let snap = self.snap.clone();
+        self.draw_filter_left(d, snap.as_ref(), l, &codex);
+        self.draw_filter_result(d, snap.as_ref(), l);
+        self.draw_filter_detail(d, snap.as_ref(), l);
+        self.draw_filter_actions(d, l);
+        self.draw_filter_sort_menu(d, l, &codex);
+        self.draw_filter_confirm(d, l);
+        self.codex = codex;
+    }
+
+    /// 仿「超限」页“用 1 颗”按钮：外框 + 聚焦底图 + 居中文字（不显示任何按键图标）
+    fn styled_btn(&mut self, d: &mut Draw, x: f32, y: f32, w: f32, h: f32, label: &str, on: bool, focus: bool) {
+        if focus {
+            d.sprite("MENU_FL_Cursor_Ent", x, y, w, h, 1.0);
+        }
+        d.sprite("MENU_FL_Cursor_EntWaku", x, y, w, h, if focus { 1.0 } else { 0.6 });
+        let lw = d.width(label, 20.0);
+        d.text_mid(x + (w - lw) / 2.0, y + h / 2.0, 20.0, if on { TEXT } else { DIM }, 1.0, label);
+    }
+
+    fn draw_filter_left(&mut self, d: &mut Draw, s: Option<&Snap>, l: usize, codex: &Codex) {
+        let (x, y, w) = (70.0, 150.0, 360.0);
+        d.sprite("MENU_BaseMain_02", x - 20.0, y - 10.0, w + 60.0, 820.0, 0.55);
+        let (bw, bh) = (w - 24.0, 52.0);
+        let bx = x + 12.0;
+        let by = y + 8.0;
+        let gap = 0.0; // 左侧按钮行间距比上一版再收窄 10px
+        let on = self.f.and;
+        let label = if on { self.t("同时生效", "All together") } else { self.t("同时生效：关（任一）", "Any match") };
+        self.styled_btn(d, bx, by, bw, bh, label, on, false);
+        self.hit(bx, by, bw, bh, Hit::FAnd);
+        let py = by + bh + gap;
+        let prev = self.t("预览：+5 满超限", "Preview: +5 max");
+        self.styled_btn(d, bx, py, bw, bh, prev, self.f.preview, false);
+        self.hit(bx, py, bw, bh, Hit::FPreview);
+        let (sx, sy, sw, sh) = (bx, py + bh + gap, bw, bh);
+        let sort_name = if self.f.sort < F_CONDS { self.f.conds[self.f.sort].kind.label(l, codex) } else {
+            [self.t("稀有度", "Rarity"), self.t("获得时间", "Acquired"), self.t("名称", "Name")][self.f.sort - F_CONDS].to_string()
+        };
+        let line = format!("{}：{}", self.t("排序", "Sort"), sort_name);
+        let ord = format!("{} {}", if self.f.asc { self.t("正序", "Asc") } else { self.t("倒序", "Desc") }, if self.f.asc { "↑" } else { "↓" });
+        self.styled_btn(d, sx, sy, sw, sh, &line, true, false);
+        self.hit(sx, sy, sw - 100.0, sh, Hit::FSortBtn);
+        d.text_mid(sx + sw - 70.0, sy + sh / 2.0, 18.0, GOLD, 1.0, &ord);
+        self.hit(sx + sw - 100.0, sy, 100.0, sh, Hit::FSortOrd);
+        let cy = sy + bh + gap;
+        let clear = self.t("全清", "Clear all");
+        self.styled_btn(d, bx, cy, bw, bh, clear, true, false);
+        self.hit(bx, cy, bw, bh, Hit::FClearAll);
+
+        let ly = cy + bh + 20.0;
+        d.sprite("MENU_Line_01", x, ly - 8.0, w, 3.0, 0.8);
+        self.hit(x, ly, w, F_ROWS * F_VIS as f32, Hit::Area(Scroll::FCond));
+        let top = self.f.ctop.min(F_CONDS.saturating_sub(F_VIS));
+        let n = s.map_or(0, |s| s.metrics.len());
+        for i in top..(top + F_VIS).min(F_CONDS) {
+            let c = self.f.conds[i].clone();
+            let ry = ly + (i - top) as f32 * F_ROWS;
+            if i == self.f.csel && self.f.focus == Focus::Cond {
+                d.sprite("MENU_FL_Cursor_Wide", x - 8.0, ry + 2.0, w + 16.0, F_ROWS - 4.0, 1.0);
+            }
+            let col = if c.on { GOLD } else { DIM };
+            d.text_mid(x + 12.0, ry + 16.0, 17.0, col, 1.0, if c.on { "■" } else { "□" });
+            self.hit(x, ry, 24.0, F_ROWS, Hit::FEnable(i));
+            d.text_clip(x + 26.0, ry + 6.0, w - 38.0, 17.0, col, 1.0, &c.kind.label(l, codex));
+            let choices = self.f.choices(i, s, l, codex);
+            let val = if c.kind.numeric() {
+                let mark = if c.ge { "≥" } else { "≤" };
+                if matches!(c.kind, Kind::PhysB | Kind::MagicB | Kind::FireB | Kind::ThunderB | Kind::HolyB) {
+                    let b = format!("{}{}{:.1}", self.t("基础", "Base"), mark, c.num);
+                    if c.num2 >= 0.0 {
+                        format!("{} {}{}{:.1}", b, self.t("加成", "Bonus"), mark, c.num2)
+                    } else {
+                        b
+                    }
+                } else {
+                    format!("{}{:.1}", mark, c.num)
+                }
+            } else if choices.is_empty() {
+                self.t("（无）", "(none)").to_string()
+            } else {
+                if c.kind == Kind::Spec {
+                    choices.get(c.idx.min(choices.len().saturating_sub(1))).map(|k| codex.key_name(k, l)).unwrap_or_default()
+                } else if c.kind.category() {
+                    let names = c.set.iter().cloned().collect::<Vec<_>>().join("·");
+                    if !names.is_empty() {
+                        names
+                    } else {
+                        let idx = c.idx.min(choices.len().saturating_sub(1));
+                        choices.get(idx).cloned().unwrap_or_else(|| self.t("任选", "Any").to_string())
+                    }
+                } else {
+                    choices.get(c.idx.min(choices.len().saturating_sub(1))).map(|k| if c.kind == Kind::Spec { codex.key_name(k, l) } else { k.clone() }).unwrap_or_default()
+                }
+            };
+            d.text_clip(x + 26.0, ry + 30.0, w - 150.0, 16.0, TEXT, if c.on { 1.0 } else { 0.6 }, &val);
+            let step = 26.0;
+            // 只有数值筛选有 ≥/≤；文字筛选固定按“=”匹配，不显示也不命中这个按钮
+            if c.kind.numeric() {
+                d.text_mid(x + w - 116.0, ry + F_ROWS / 2.0, 16.0, GOLD, 1.0, if c.ge { "≥" } else { "≤" });
+                self.hit(x + w - 128.0, ry, 26.0, F_ROWS, Hit::FCmp(i));
+            }
+            d.text_mid(x + w - 90.0, ry + F_ROWS / 2.0, 16.0, DIM, 1.0, "×");
+            d.text_mid(x + w - 64.0, ry + F_ROWS / 2.0, 16.0, DIM, 1.0, "−");
+            d.text_mid(x + w - 32.0, ry + F_ROWS / 2.0, 16.0, DIM, 1.0, "+");
+            self.hit(x + w - 102.0, ry, 24.0, F_ROWS, Hit::FClear(i));
+            self.hit(x + w - 76.0, ry, step, F_ROWS, Hit::FStep(i, 0, -1));
+            self.hit(x + w - 44.0, ry, step, F_ROWS, Hit::FStep(i, 0, 1));
+            self.hit(x + 22.0, ry, w - 150.0, F_ROWS, Hit::FCond(i));
+        }
+        self.bar(d, Scroll::FCond, x + w + 8.0, ly, F_ROWS * F_VIS as f32, top, F_VIS, F_CONDS);
+        let hint = if self.f.conds.get(self.f.csel).is_some_and(|c| c.kind == Kind::Spec) {
+            self.t("A 启停，± 词条，X 清除", "A / ± / X")
+        } else {
+            self.t("A 选项，X 清除，Y 全清，LB/RB 左右值", "A/X/Y, LB/RB bounds")
+        };
+        let tip = format!("{} / {}  ·  {}", self.t("数值", "values"), n, hint);
+        let ty = ly + F_ROWS * F_VIS as f32 + 10.0;
+        d.text_clip(x, ty, w, 15.0, DIM, 1.0, &tip);
+    }
+
+    fn draw_filter_result(&mut self, d: &mut Draw, s: Option<&Snap>, l: usize) {
+        let (x, y, w) = (455.0, 150.0, 520.0);
+        d.sprite("MENU_BaseMain_02", x - 20.0, y - 10.0, w + 60.0, 820.0, 0.55);
+        d.text(x, y + 6.0, 26.0, GOLD, 1.0, self.t("筛选结果", "Results"));
+        d.sprite("MENU_Line_01", x, y + 46.0, w, 3.0, 0.8);
+        let n = self.v_filter.len();
+        let (ly, rh, vis) = (y + 82.0, 76.0, RESULT_VIS);
+        let top = self.f.top.min(n.saturating_sub(vis));
+        self.hit(x, ly, w, rh * vis as f32, Hit::Area(Scroll::FResult));
+        if n == 0 {
+            let msg = if s.is_some_and(|s| !s.metrics_done) { self.t("正在计算武器数值……", "Calculating weapon values…") } else { self.t("没有符合条件的武器", "No armament matches") };
+            d.wrapped(x + 20.0, ly + 20.0, w - 40.0, 22.0, DIM, 1.0, msg);
+        }
+        for i in top..(top + vis).min(n) {
+            let Some(wp) = s.and_then(|s| self.v_filter.get(i).and_then(|&p| s.weapons.get(p))) else { continue };
+            let ry = ly + (i - top) as f32 * rh;
+            if i == self.f.rsel {
+                d.sprite("MENU_FL_Cursor_Wide", x - 8.0, ry + 2.0, w + 16.0, rh - 4.0, if self.f.focus == Focus::Result { 1.0 } else { 0.45 });
+            }
+            if wp.loaded {
+                d.icon(wp.icon, x + 12.0, ry + 6.0, 64.0, 1.0);
+                d.badges(x + 13.0, ry + 7.0, 20.0, 64.0, wp.worn, wp.locked, wp.discard);
+                d.text_clip(x + 92.0, ry + 10.0, w - 100.0, 24.0, RAR[wp.rar.min(3)], 1.0, &wp.name);
+                let sub = format!("{} · +{}", wtype_name(wp.wtype, l), wp.level);
+                d.text(x + 92.0, ry + 44.0, 19.0, DIM, 1.0, &sub);
+            }
+            self.hit(x, ry, w, rh, Hit::FResult(i));
+        }
+        for i in window(top, vis, n, LIST_MARGIN).filter(|&i| i < top || i >= top + vis) {
+            if let Some(wp) = s.and_then(|s| self.v_filter.get(i).and_then(|&p| s.weapons.get(p))) { d.preload(wp.icon); }
+        }
+        self.bar(d, Scroll::FResult, x + w + 8.0, ly, rh * vis as f32, top, vis, n);
+    }
+
+    fn draw_filter_detail(&mut self, d: &mut Draw, s: Option<&Snap>, _l: usize) {
+        let (x, y, w) = (1010.0, 150.0, 510.0);
+        let Some(s) = s else { d.sprite("MENU_FL_MenuBase", x - 16.0, y - 8.0, w + 32.0, 830.0, 0.9); return };
+        let Some(&pos) = self.v_filter.get(self.f.rsel) else { d.sprite("MENU_FL_MenuBase", x - 16.0, y - 8.0, w + 32.0, 830.0, 0.9); return };
+        let Some(wp) = s.weapons.get(pos).cloned() else { return };
+        let mut shown = wp.clone();
+        if let Some(m) = s.metrics.get(&wp.idx) {
+            shown.spell = if self.f.preview { m.p_spell } else { m.spell };
+            if self.f.preview {
+                shown.level = m.level_at(true, 5);
+                shown.atk = std::array::from_fn(|e| (m.p_base[e] as i32, m.p_bonus[e] as i32));
+                shown.crit = m.p_crit;
+                shown.guard = m.p_guard;
+                shown.boost = m.p_boost;
+                shown.weight = m.p_weight;
+            }
+        }
+        self.draw_wdetail_at(d, &shown, x, w);
+        if self.f.preview {
+            d.text(x + 20.0, y + 132.0, 19.0, GOLD, 1.0, self.t("预览：+5 满超限", "Preview: +5, max overlimit"));
+        }
+    }
+
+    /// 最右侧空出来的区域：六个功能按钮从上往下 1×6 排，宽度收窄
+    fn draw_filter_actions(&mut self, d: &mut Draw, l: usize) {
+        let (x, y, w) = (1575.0, 150.0, 290.0);
+        d.sprite("MENU_FL_MenuBase", x - 16.0, y - 8.0, w + 32.0, 830.0, 0.9);
+        let labels = [
+            self.t("弃置 / 取消弃置", "Discard / Undiscard"),
+            self.t("批量弃置 / 取消", "Batch discard / undo"),
+            self.t("锁定 / 取消锁定", "Lock / Unlock"),
+            self.t("批量锁定 / 取消", "Batch lock / unlock"),
+            self.t("跳转重铸", "Go to Reforge"),
+            self.t("跳转超限", "Go to Overlimit"),
+        ];
+        let (bw, bh, gap) = (w - 20.0, 58.0, 10.0);
+        for i in 0..6 {
+            let bx = x + 10.0;
+            let by = y + 16.0 + i as f32 * (bh + gap);
+            let focus = self.f.focus == Focus::Act && self.f.act == i;
+            self.styled_btn(d, bx, by, bw, bh, labels[i], focus, focus);
+            self.hit(bx, by, bw, bh, Hit::FAct(i));
+        }
+        let _ = l;
+    }
+
+    fn draw_filter_sort_menu(&mut self, d: &mut Draw, l: usize, codex: &Codex) {
+        let Some(cur) = self.f.sort_menu else { return };
+        let n = F_CONDS + 3;
+        let (x, y, w, rh) = (435.0, 150.0, 430.0, 46.0);
+        let h = (n.min(12) as f32 * rh + 12.0).min(680.0);
+        d.rect(x - 8.0, y - 4.0, w + 16.0, h, [12, 11, 8], 0.97);
+        d.sprite("MENU_FL_MenuBase", x - 8.0, y - 4.0, w + 16.0, h, 1.0);
+        let top = cur.saturating_sub(5).min(n.saturating_sub(12));
+        for i in top..(top + 12).min(n) {
+            let ry = y + 2.0 + (i - top) as f32 * rh;
+            if i == cur { d.sprite("MENU_FL_Cursor_Wide", x - 6.0, ry + 1.0, w + 12.0, rh - 2.0, 1.0); }
+            let name = if i < F_CONDS { self.f.conds[i].kind.label(l, codex) } else {
+                [self.t("稀有度", "Rarity"), self.t("获得时间", "Acquired"), self.t("名称", "Name")][i - F_CONDS].to_string()
+            };
+            d.text_mid(x + 12.0, ry + rh / 2.0, 20.0, if i == self.f.sort { GOLD } else { TEXT }, 1.0, &name);
+            self.hit(x, ry, w, rh, Hit::FSortRow(i));
+        }
+    }
+
+    fn draw_filter_confirm(&mut self, d: &mut Draw, _l: usize) {
+        let Some(act) = self.f.pending else { return };
+        let n = self.v_filter.len();
+        let l1 = if act == 1 {
+            if self.lang() == 0 { format!("批量弃置 {n} 件武器？") } else { format!("Discard {n} weapons?") }
+        } else if self.lang() == 0 {
+            format!("批量锁定 {n} 件武器？")
+        } else {
+            format!("Lock {n} weapons?")
+        };
+        let l2 = self.t("穿着的、锁定的会自动跳过；锁定时会取消弃置。", "Worn and locked ones are skipped; locking clears discard marks.");
+        // 原版对话框横条：渐隐深色带 + 对话框图 + 上下两条金色光线
+        d.rect(-2000.0, -2000.0, 6000.0, 6000.0, [0, 0, 0], 0.5);
+        d.band(-100.0, 400.0, 2120.0, 280.0, 0.92);
+        d.sprite("MENU_FL_Dialog", -40.0, 410.0, 2000.0, 260.0, 0.8);
+        d.sprite("MENU_FL_Cursor_Top", 160.0, 418.0, 1600.0, 22.0, 0.9);
+        d.sprite("MENU_FL_Cursor_Top", 160.0, 640.0, 1600.0, 22.0, 0.9);
+        for (i, t) in [l1.as_str(), l2].iter().enumerate() {
+            let tw = d.width(t, 26.0).min(1700.0);
+            d.text_clip(960.0 - tw / 2.0, 470.0 + i as f32 * 46.0, 1700.0, 26.0, if i == 0 { TEXT } else { GOLD }, 1.0, t);
+        }
+        let ok = self.t("确定", "Confirm");
+        let no = self.t("取消", "Cancel");
+        let (wo, wn) = (d.width(ok, 26.0), d.width(no, 26.0));
+        let total = 44.0 + wo + 60.0 + 44.0 + wn;
+        let mut bx = 960.0 - total / 2.0;
+        let ready = self.f.confirm_t >= CONFIRM_GUARD;
+        d.glyph("KG_XboxSeries_R_D", bx, 575.0, 38.0);
+        d.text_mid(bx + 44.0, 594.0, 26.0, if ready { TEXT } else { DIM }, 1.0, ok);
+        self.hit(bx, 570.0, 44.0 + wo, 48.0, Hit::Ok);
+        bx += 44.0 + wo + 60.0;
+        d.glyph("KG_XboxSeries_R_R", bx, 575.0, 38.0);
+        d.text_mid(bx + 44.0, 594.0, 26.0, TEXT, 1.0, no);
+        self.hit(bx, 570.0, 44.0 + wn, 48.0, Hit::Cancel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(idx: u32, rar: usize, base: f32, pre: f32, weight: f32) -> String {
+        let z = "0,0,0,0,0";
+        format!(
+            "w\t{idx}\t{rar}\t0\t0\t1\t0\t{idx}\t-\t0\t{idx}\n\
+             m\t{idx}\t{idx}\t0\t{base:.1},0,0,0,0\t10,0,0,0,0\t100\t{z}\t0\t{weight:.1}\t0,0,0,0,0\t\
+             {pre:.1},0,0,0,0\t10,0,0,0,0\t100\t{z}\t0\t{weight:.1}\t0,0,0,0,0\t0\t0\t\n"
+        )
+    }
+
+    fn snap() -> Snap {
+        let mut t = String::from("lang\t0\n");
+        t += &line(1, 3, 100.0, 100.0, 5.0);
+        t += &line(2, 0, 50.0, 200.0, 10.0);
+        t += "mdone\n";
+        Snap::parse(&t)
+    }
+
+    #[test]
+    fn result_selection_never_indexes_condition_rows() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.f.rsel = 100;
+        w.f.focus = Focus::Result;
+        w.handle_filter(Act { b: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Cond);
+        w.handle_filter(Act { down: true, a: true, ..Act::default() });
+        assert!(w.f.csel < F_CONDS);
+    }
+
+    #[test]
+    fn bonus_and_total_use_a_step_of_100() {
+        let mut w = Workshop::default();
+        w.f.ensure();
+        for k in [Kind::PhysA, Kind::MagicA, Kind::FireA, Kind::ThunderA, Kind::HolyA, Kind::TotalAtk] {
+            let idx = k as usize;
+            w.f.step_clamped(idx, 0, 1, usize::MAX);
+            assert_eq!(w.f.conds[idx].num, 100.0, "{k:?} 的步长应为 100");
+            w.f.step_clamped(idx, 0, -1, usize::MAX);
+            assert_eq!(w.f.conds[idx].num, 0.0);
+        }
+        let physb = Kind::PhysB as usize;
+        w.f.step_clamped(physb, 0, 1, usize::MAX);
+        assert_eq!(w.f.conds[physb].num, 10.0, "物理基础仍保持步长 10");
+    }
+
+    #[test]
+    fn phys_base_filters_by_base_value() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.f.and = true;
+        w.f.conds[Kind::PhysB as usize].on = true;
+        w.f.conds[Kind::PhysB as usize].num = 80.0;
+        w.refresh_views();
+        assert_eq!(w.v_filter, vec![0], "物理基础条件应只留下基础攻击 ≥80 的武器");
+    }
+
+    #[test]
+    fn toggle_and_changes_the_filter_key() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        assert!(w.f.and);
+        let before = w.f.key();
+        w.f.toggle_and();
+        assert!(!w.f.and);
+        assert_ne!(before, w.f.key());
+        w.f.toggle_and();
+        assert!(w.f.and);
+    }
+
+    #[test]
+    fn multi_choice_conditions_have_concrete_options() {
+        let mut t = String::from("lang\t0\nw\t1\t3\t0\t0\t1\t0\t5\tdr_test\t0\t1\n");
+        t += "m\t1\t1\t0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t1\t0\t火焰\n";
+        t += "mdone\n";
+        let s = Snap::parse(&t);
+        let mut w = Workshop::default();
+        w.set_snap(s);
+        w.page = 6;
+        w.f.ensure();
+        let c = std::mem::take(&mut w.codex);
+        assert_eq!(w.f.choices(Kind::Spec as usize, w.snap.as_ref(), 0, &c), vec!["dr_test"]);
+        assert_eq!(w.f.choices(Kind::School as usize, w.snap.as_ref(), 0, &c), vec!["火焰"]);
+        assert_eq!(w.f.choices(Kind::Status as usize, w.snap.as_ref(), 0, &c).len(), 7);
+        w.codex = c;
+    }
+
+    #[test]
+    fn spell_power_is_numeric_step_100_and_previewable() {
+        let mut t = String::from("lang\t0\nw\t1\t3\t0\t0\t1\t0\t5\t-\t0\t1\n");
+        t += "m\t1\t1\t0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t0\t0\t\n";
+        t += "ms\t1\t350.0\t420.0\nmdone\n";
+        let mut w = Workshop::default();
+        w.set_snap(Snap::parse(&t));
+        w.page = 6;
+        w.f.ensure();
+        w.f.and = true;
+        let i = Kind::SpellPower as usize;
+        w.filter_step(i, 0, 1);
+        assert_eq!(w.f.conds[i].num, 100.0, "法术强度步长为 100");
+        w.f.conds[i].on = true;
+        w.f.conds[i].num = 300.0;
+        w.refresh_views();
+        assert_eq!(w.v_filter, vec![0]);
+        w.f.conds[i].num = 500.0;
+        w.refresh_views();
+        assert!(w.v_filter.is_empty());
+        w.f.conds[i].num = 400.0;
+        w.f.preview = true;
+        w.refresh_views();
+        assert_eq!(w.v_filter, vec![0], "预览用法术强度预测值");
+    }
+
+    #[test]
+    fn status_multi_select_matches_the_named_bit() {
+        let mut t = String::from("lang\t0\nw\t1\t3\t0\t0\t1\t0\t5\t-\t0\t1\n");
+        t += "m\t1\t1\t0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t0\t2\t\n";
+        t += "mdone\n";
+        let mut w = Workshop::default();
+        w.set_snap(Snap::parse(&t));
+        w.page = 6;
+        w.f.ensure();
+        w.f.and = true;
+        let i = Kind::Status as usize;
+        w.f.conds[i].on = true;
+        w.f.conds[i].set.push("中毒".to_string());
+        w.refresh_views();
+        assert_eq!(w.v_filter, vec![0], "多选异常应按名称找对应位掩码");
+    }
+
+    #[test]
+    fn yes_no_filters_use_the_right_direction() {
+        let mut t = String::from("lang\t0\nw\t1\t3\t0\t1\t1\t0\t5\t-\t1\t1\n");
+        t += "m\t1\t1\t0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t1\t0\t\n";
+        t += "mdone\n";
+        let s = Snap::parse(&t);
+        for kind in [Kind::Assault, Kind::Locked, Kind::Discard] {
+            let mut w = Workshop::default();
+            w.set_snap(s.clone());
+            w.page = 6;
+            w.f.ensure();
+            w.f.and = true;
+            let i = kind as usize;
+            w.f.conds[i].on = true;
+            w.f.conds[i].idx = 1;
+            w.refresh_views();
+            assert_eq!(w.v_filter, vec![0], "{kind:?} 选「是」应留下真值武器");
+
+            w.f.conds[i].idx = 2;
+            w.refresh_views();
+            assert!(w.v_filter.is_empty(), "{kind:?} 选「否」不应留下真值武器");
+        }
+    }
+
+    #[test]
+    fn school_choices_strip_parentheses_and_blocked_entry() {
+        assert_eq!(clean_school("火焰(提高魔力)"), "火焰");
+        assert_eq!(clean_school("圣印（测试） "), "圣印");
+        assert_eq!(clean_school("火焰＋40%"), "火焰");
+        let mut t = String::from("lang\t0\nw\t1\t3\t0\t0\t1\t0\t5\t-\t0\t1\n");
+        t += "m\t1\t1\t0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t1\t0\t火焰(测试)＋40%,免疫力、健壮度、理智度、抗死度＋40\n";
+        t += "mdone\n";
+        let mut w = Workshop::default();
+        w.set_snap(Snap::parse(&t));
+        w.page = 6;
+        w.f.ensure();
+        let c = std::mem::take(&mut w.codex);
+        assert_eq!(w.f.choices(Kind::School as usize, w.snap.as_ref(), 0, &c), vec!["火焰"]);
+        w.codex = c;
+    }
+
+    #[test]
+    fn spec_filters_by_displayed_candidate_without_set() {
+        let mut t = String::from("lang\t0\nw\t1\t3\t0\t0\t1\t0\t5\tdr_test\t0\t1\n");
+        t += "m\t1\t1\t0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t1\t0\t\n";
+        t += "mdone\n";
+        let mut w = Workshop::default();
+        w.set_snap(Snap::parse(&t));
+        w.page = 6;
+        w.f.ensure();
+        let idx = Kind::Spec as usize;
+        w.f.conds[idx].on = true;
+        w.f.conds[idx].idx = 0;
+        w.f.conds[idx].set.clear();
+        w.f.conds[idx].set.push("dr_wrong".to_string());
+        w.refresh_views();
+        assert_eq!(w.v_filter, vec![0], "当前显示的武器词条应直接参与筛选");
+    }
+
+    #[test]
+    fn finite_choices_do_not_wrap_past_the_end() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        let rar = Kind::Rarity as usize;
+        w.f.conds[rar].idx = 4;
+        w.filter_step(rar, 0, 1);
+        assert_eq!(w.f.conds[rar].idx, 4, "传说之后不能再加");
+        w.filter_step(rar, 0, -1);
+        assert_eq!(w.f.conds[rar].idx, 3, "往回能到史诗");
+
+        let lv = Kind::Level as usize;
+        w.f.conds[lv].num = 5.0;
+        w.filter_step(lv, 0, 1);
+        assert_eq!(w.f.conds[lv].num, 5.0, "强化等级最多 +5");
+    }
+
+    #[test]
+    fn rarity_is_a_text_choice_not_a_number() {
+        assert!(!Kind::Rarity.numeric());
+        assert!(Kind::Rarity.uses_idx());
+
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        let idx = Kind::Rarity as usize;
+        w.f.conds[idx].on = true;
+        w.f.conds[idx].idx = 4; // 传说（0=不限，1=普通，2=稀有，3=史诗，4=传说）
+        w.refresh_views();
+        assert_eq!(w.v_filter, vec![0], "只留下传说武器");
+    }
+
+    #[test]
+    fn category_choices_start_with_any() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        let l = w.lang().min(1);
+        let c = std::mem::take(&mut w.codex);
+        let rar = w.f.choices(Kind::Rarity as usize, Some(&w.snap.clone().unwrap()), l, &c);
+        let typ = w.f.choices(Kind::Wtype as usize, Some(&w.snap.clone().unwrap()), l, &c);
+        let atk = w.f.choices(Kind::Assault as usize, Some(&w.snap.clone().unwrap()), l, &c);
+        assert_eq!(rar[0], any_name(l));
+        assert_eq!(typ[0], any_name(l));
+        assert_eq!(atk[0], any_name(l));
+        w.codex = c;
+    }
+
+    #[test]
+    fn and_or_and_preview_change_the_result() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.f.and = true;
+        w.f.conds[Kind::PhysB as usize].on = true;
+        w.f.conds[Kind::PhysB as usize].num = 80.0;
+        w.refresh_views();
+        assert_eq!(w.v_filter, vec![0], "物理基础 ≥80 只有第一把");
+
+        w.f.conds[Kind::Weight as usize].on = true;
+        w.f.conds[Kind::Weight as usize].num = 1000.0;
+        w.f.conds[Kind::Weight as usize].ge = false;
+        w.refresh_views();
+        assert_eq!(w.v_filter, vec![0], "AND：重量条件也不满足第二把");
+        w.f.and = false;
+        w.refresh_views();
+        assert_eq!(w.v_filter.len(), 2, "OR：重量条件让两把都进来");
+
+        w.f.and = true;
+        w.f.conds[Kind::Weight as usize].on = false;
+        w.f.conds[Kind::PhysB as usize].num = 150.0;
+        w.refresh_views();
+        assert!(w.v_filter.is_empty(), "当前值没有 150 以上的");
+        w.f.preview = true;
+        w.refresh_views();
+        assert_eq!(w.v_filter, vec![1], "预览用 +5 满超限的数值");
+    }
+
+    #[test]
+    fn batch_confirm_sends_request_and_cancel_clears_pending() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.refresh_views();
+        w.f.pending = Some(1);
+        w.f.confirm_t = CONFIRM_GUARD;
+        w.handle_filter(Act { a: true, ..Act::default() });
+        assert!(w.f.pending.is_none(), "确定后确认框要关掉");
+        assert!(matches!(w.reqs.as_slice(), [Req::DiscardSet { ids, mark: true }] if ids.len() == 2));
+
+        w.f.pending = Some(3);
+        w.handle_filter(Act { b: true, ..Act::default() });
+        assert!(w.f.pending.is_none(), "取消后确认框也要关掉");
+        assert_eq!(w.reqs.len(), 1, "取消不应发请求");
+    }
+
+    #[test]
+    fn batch_discard_dialog_accepts_ok_and_cancel() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.refresh_views();
+
+        w.filter_act_click(1);
+        assert_eq!(w.f.pending, Some(1));
+        assert!(!w.waiting, "弹确认框时不能进 waiting，否则确定/取消点不到");
+        w.f.confirm_t = CONFIRM_GUARD;
+        w.handle_filter(Act { b: true, ..Act::default() });
+        assert!(w.f.pending.is_none(), "取消只关弹窗");
+        assert!(w.reqs.is_empty(), "取消不应发请求");
+        assert!(!w.waiting);
+
+        w.filter_act_click(1);
+        w.f.confirm_t = CONFIRM_GUARD;
+        w.handle_filter(Act { a: true, ..Act::default() });
+        assert!(matches!(w.reqs.as_slice(), [Req::DiscardSet { ids, mark: true }] if ids.len() == 2));
+        assert!(w.waiting, "确定后发请求并进入处理中");
+    }
+}

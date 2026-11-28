@@ -986,6 +986,30 @@ fn install() -> Result<&'static Rvas, String> {
     Ok(v)
 }
 
+/// 装备工坊「筛选」页用：直接把某把生成武器锁上 / 解锁（不是切换）。
+/// 返回 2 = 状态变了、1 = 本来就是这样、0 = 没做成（dark_core 按 2 计「改了几把」）。
+#[unsafe(no_mangle)]
+pub extern "C" fn dr_lock_set(slot: i32, cat: u32, base: u32, mark: u32) -> u32 {
+    if cat != 0 || base == 0 { return 0; }
+    let Some((_, name)) = character() else { return 0 };
+    let key = (slot, 0u8, base);
+    let changed = with_locked(|m| {
+        let had = m.contains_key(&key);
+        if mark != 0 {
+            m.insert(key, name.clone());
+        } else {
+            m.remove(&key);
+        }
+        save_locked(m);
+        had != (mark != 0)
+    });
+    if mark != 0 && drop_discard(slot, base) {
+        log(&format!("锁定：格子 {slot} 编号 {base} 同时取消了弃置"));
+    }
+    log(&format!("工坊锁定：格子 {slot} 编号 {base}（{name}）{}", if mark != 0 { "锁上" } else { "解锁" }));
+    if changed { 2 } else { 1 }
+}
+
 /// # Safety
 /// 由加载器（YAFSML / me3）调用，不要自己调用。
 #[unsafe(no_mangle)]

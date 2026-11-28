@@ -10,6 +10,7 @@
 //!     减伤率 = 八种减伤的平均，和重量都是游戏参数里这件现在的数（dark_core 索引 a 行最后两列）。默认 = 穿着的在前、按获得时间（降序 = 新的在前）；
 //!     按稀有度 / 减伤率 / 重量排时一样的再按默认的顺序。换排序时选中的来源跟着走。
 //!     手柄：列表第一行按上到标题栏（落在词条筛选上），左右在 排序 / 升降序 / 词条筛选 之间走，A 打开 / 切换，X 恢复默认。
+use super::filter_page::FilterKey;
 use super::reforge::wtype_name;
 use super::*;
 
@@ -67,8 +68,9 @@ pub(super) struct ViewKey {
     rfilter: usize,
     otab: usize,
     kcat: usize,
-    q: [String; 6],
+    q: [String; 7],
     kf: [Vec<String>; 4],
+    f: FilterKey,
     sort: usize,
     asc: bool,
 }
@@ -113,13 +115,13 @@ impl Workshop {
 
     /// 设这一页的关键词（离线预览、测试用）
     pub fn set_query(&mut self, q: &str) {
-        self.query[self.page.min(5)] = q.to_string();
+        self.query[self.page.min(6)] = q.to_string();
         self.refresh_views();
     }
 
     /// 这一页的关键词（拆好的）
     pub(super) fn terms(&self, page: usize) -> Vec<String> {
-        terms_of(&self.query[page.min(5)])
+        terms_of(&self.query[page.min(6)])
     }
 
     /// 这一页的词条筛选：（第几份, 最多选几个）；没有筛选的页是 None
@@ -148,6 +150,7 @@ impl Workshop {
             kcat: self.kcat,
             q: self.query.clone(),
             kf: self.kf.clone(),
+            f: self.f.key(),
             sort: self.sort.min(SORT_N - 1),
             asc: self.asc,
         };
@@ -157,7 +160,7 @@ impl Workshop {
         let prev_src = self.v_src.get(self.sel[0]).copied();
         let old = self.view_key.replace(key.clone());
         let l = self.lang().min(1);
-        let t: [Vec<String>; 6] = std::array::from_fn(|i| terms_of(&key.q[i]));
+        let t: [Vec<String>; 7] = std::array::from_fn(|i| terms_of(&key.q[i]));
         if let Some(s) = &self.snap {
             self.v_src = s.src_view[key.filter].iter().copied().filter(|&i| piece_ok(s, &s.pieces[i], &t[0], &key.kf[0], l)).collect();
             let mut tgt = s.tgt_view.clone();
@@ -176,10 +179,14 @@ impl Workshop {
         } else {
             self.v_src.clear();
             self.v_wpn.clear();
+            self.v_filter.clear();
             self.v_ovl.clear();
             self.v_tgt.clear();
             self.tgt_rank.clear();
         }
+        let snap = self.snap.as_ref();
+        let vf = &mut self.v_filter;
+        self.f.apply(snap, vf);
         self.v_k = self.codex_filtered(key.kcat, &t[5]);
         // 百科搜索：这一类没有结果就跳到第一个有结果的类别
         if self.v_k.is_empty() && !t[5].is_empty() && old.as_ref().is_some_and(|o| o.q[5] != key.q[5]) {
@@ -292,7 +299,7 @@ impl Workshop {
     }
 
     pub(super) fn query_clear(&mut self) {
-        self.query[self.page.min(5)].clear();
+        self.query[self.page.min(6)].clear();
     }
 
     /// 手柄 / 方向键：在列表第一行再往上就走到标题栏的筛选按钮
@@ -439,7 +446,7 @@ impl Workshop {
     pub(super) fn draw_search(&mut self, d: &mut Draw) {
         let sorting = self.page == 0;
         let (x, y, w, h) = (900.0, 58.0, if sorting { 250.0 } else { 350.0 }, 40.0);
-        let p = self.page.min(5);
+        let p = self.page.min(6);
         if self.picker.is_none() && !self.confirm {
             let hint = self.t("拼音搜索（按 / 输入）", "Search (press /)").to_string();
             let focus = std::mem::take(&mut self.focus_search);
