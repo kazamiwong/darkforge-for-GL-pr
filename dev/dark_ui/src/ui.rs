@@ -94,6 +94,8 @@ const TEXT_MID: f32 = 0.42;
 // 手柄按键（XINPUT_GAMEPAD_*）；左摇杆推到底也算十字键（lib.rs 合进来）
 pub const P_UP: u16 = 0x0001;
 pub const P_START: u16 = 0x0010;
+/// BACK 键（筛选页数值条件的 ≥/≤ 切换用）。位值与摇杆板 PN_UP 相同，但按钮板 / 摇杆板分离（见 F1），互不串线
+pub const P_BACK: u16 = 0x0020;
 pub const P_DOWN: u16 = 0x0002;
 pub const P_LEFT: u16 = 0x0004;
 pub const P_RIGHT: u16 = 0x0008;
@@ -128,6 +130,8 @@ pub struct Act {
     pub nav_right: bool,
     pub lb: bool,
     pub rb: bool,
+    /// 手柄 BACK 键：筛选页数值条件的 ≥/≤ 切换
+    pub back: bool,
     pub a: bool,
     pub b: bool,
     pub x: bool,
@@ -864,6 +868,7 @@ impl Workshop {
             y: pressed & P_Y != 0 || once(Key::R),
             lt: pressed & P_LT != 0 || once(Key::Q),
             rt: pressed & P_RT != 0 || once(Key::E),
+            back: pressed & P_BACK != 0,
             filter: pressed & P_START != 0 || (once(Key::F) && !ctrl),
             search: once(Key::Slash) || (once(Key::F) && ctrl),
         }

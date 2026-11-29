@@ -890,7 +890,7 @@ impl Workshop {
                 if self.f.focus != Focus::Tool {
                     return;
                 }
-                if a.nav_right {
+                if a.nav_right || a.rb {
                     match self.f.tool {
                         5 => self.f.tool = 6,
                         1 => self.f.tool = 7,
@@ -899,7 +899,7 @@ impl Workshop {
                         _ => self.f.focus = Focus::Result,
                     }
                 }
-                if a.nav_left {
+                if a.nav_left || a.lb {
                     match self.f.tool {
                         6 => self.f.tool = 5,
                         7 => self.f.tool = 1,
@@ -922,15 +922,18 @@ impl Workshop {
                     if csel + 1 >= F_CONDS { self.f.focus = Focus::Result; }
                     else { self.f.csel += 1; }
                 }
-                if a.nav_left { self.f.focus = Focus::Tool; self.f.tool = 0; }
-                if a.nav_right { self.f.focus = Focus::Result; }
+                // LB/RB 和摇杆左右同效：只做左右切换（用户 2026-11-29 重述的按键表）
+                if a.nav_left || a.lb { self.f.focus = Focus::Tool; self.f.tool = 0; }
+                if a.nav_right || a.rb { self.f.focus = Focus::Result; }
                 let l = self.lang().min(1);
                 let max_idx = self.f.max_idx(csel, self.snap.as_ref(), l, &self.codex, self.snap_gen);
                 if a.left { self.f.bound = 0; self.f.step_clamped(self.f.csel, 0, -1, max_idx); }
                 if a.right { self.f.bound = 0; self.f.step_clamped(self.f.csel, 0, 1, max_idx); }
-                if a.lb { self.f.bound = 1; self.f.step_clamped(self.f.csel, 1, -1, max_idx); }
-                if a.rb { self.f.bound = 1; self.f.step_clamped(self.f.csel, 1, 1, max_idx); }
                 if a.b { self.reqs.push(Req::Close); return; }
+                // BACK：数值类条件的 ≥/≤ 切换（选项类没有比较符，不响应）
+                if a.back && self.f.conds.get(self.f.csel).is_some_and(|c| c.kind.numeric()) {
+                    self.f.toggle_cmp(self.f.csel);
+                }
                 // 词条条件按当前显示的候选直接参与筛选（matches 只认 idx），A 和其它条件一样是开关；
                 // 旧版「往 set 里勾选」的逻辑已删（审查报告 F3）
                 if a.a { self.f.toggle_enable(self.f.csel); }
@@ -942,18 +945,17 @@ impl Workshop {
                 self.f.rsel = self.f.rsel.min(n.saturating_sub(1));
                 if up { self.f.rsel = self.f.rsel.saturating_sub(1); }
                 if down { self.f.rsel = (self.f.rsel + 1).min(n.saturating_sub(1)); }
-                if a.left || a.nav_left { self.f.focus = Focus::Cond; }
-                if a.right || a.nav_right || a.a { self.f.focus = Focus::Act; }
+                // 十字键左右在结果区无作用（用户按键表：仅用于筛选项目调整），左右切换走摇杆 / LB/RB
+                if a.nav_left || a.lb { self.f.focus = Focus::Cond; }
+                if a.nav_right || a.rb || a.a { self.f.focus = Focus::Act; }
                 if a.b { self.f.focus = Focus::Cond; }
             }
             Focus::Act => {
-                // 1×6 纵排：方向键左右仍顺着走；WASD 的 A 用来离开动作区，D 顺着走到下一项
+                // 1×6 纵排：上下切项；WASD 的 A 用来离开动作区，D 顺着走到下一项
                 if up { self.f.act = if self.f.act == 0 { 5 } else { self.f.act - 1 }; }
                 if down { self.f.act = (self.f.act + 1) % 6; }
-                if a.left { self.f.act = if self.f.act == 0 { 5 } else { self.f.act - 1 }; }
-                if a.right { self.f.act = (self.f.act + 1) % 6; }
-                if a.nav_left { self.f.focus = Focus::Result; }
-                if a.nav_right { self.f.act = (self.f.act + 1) % 6; }
+                if a.nav_left || a.lb { self.f.focus = Focus::Result; }
+                if a.nav_right || a.rb { self.f.act = (self.f.act + 1) % 6; }
                 if a.a { self.filter_act_click(self.f.act); }
                 if a.b { self.f.focus = Focus::Result; }
             }
@@ -1284,7 +1286,8 @@ impl Workshop {
             self.hit(x + w - 102.0, ry, 24.0, F_ROWS, Hit::FClear(i));
             self.hit(x + w - 76.0, ry, step, F_ROWS, Hit::FStep(i, 0, -1));
             self.hit(x + w - 44.0, ry, step, F_ROWS, Hit::FStep(i, 0, 1));
-            self.hit(x + 22.0, ry, w - 150.0, F_ROWS, Hit::FCond(i));
+            // 行首「□/■」开关命中区宽 24：从这里 x+24 起步，消掉 2px 重叠（审查报告 F13）
+            self.hit(x + 24.0, ry, w - 152.0, F_ROWS, Hit::FCond(i));
         }
         self.bar(d, Scroll::FCond, x + w + 8.0, ly, F_ROWS * F_VIS as f32, top, F_VIS, F_CONDS);
         let ty = ly + F_ROWS * F_VIS as f32 + 10.0;
@@ -2269,6 +2272,81 @@ mod tests {
         w.handle_filter(Act { right: true, ..Act::default() });
         assert_ne!(w.f.conds[i].num, before, "方向键右仍是条件数值 +");
         assert_eq!(w.f.focus, Focus::Cond, "方向键左右不能切走焦点");
+    }
+
+    /// 用户 2026-11-29 重述的按键表：LB/RB 在筛选页只做左右切换，不再调行内第二阈值
+    #[test]
+    fn lb_rb_only_switch_focus_horizontally() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        let i = Kind::PhysB as usize;
+        w.f.focus = Focus::Cond;
+        w.f.csel = i;
+        let before = w.f.conds[i].clone();
+        w.handle_filter(Act { lb: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Tool, "条件区 LB = 左切到工具区");
+        assert_eq!(w.f.conds[i], before, "LB 不再改条件数值");
+        w.f.focus = Focus::Cond;
+        w.handle_filter(Act { rb: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Result, "条件区 RB = 右切到结果区");
+        w.handle_filter(Act { lb: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Cond, "结果区 LB = 回条件区");
+        w.f.focus = Focus::Act;
+        w.f.act = 2;
+        w.handle_filter(Act { lb: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Result, "动作区 LB = 回结果区");
+        w.f.focus = Focus::Result;
+        w.handle_filter(Act { rb: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Act, "结果区 RB = 进动作区");
+        // 工具区：RB 右切到下一个按钮
+        w.f.focus = Focus::Tool;
+        w.f.tool = 5;
+        w.handle_filter(Act { rb: true, ..Act::default() });
+        assert_eq!(w.f.tool, 6, "工具区 RB 右切按钮");
+    }
+
+    /// BACK 只对数值类条件切 ≥/≤；选项类（稀有度等）没有比较符，不响应
+    #[test]
+    fn back_toggles_compare_only_for_numeric_conditions() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        let num = Kind::PhysB as usize;
+        w.f.focus = Focus::Cond;
+        w.f.csel = num;
+        let before = w.f.conds[num].ge;
+        w.handle_filter(Act { back: true, ..Act::default() });
+        assert_ne!(w.f.conds[num].ge, before, "数值类 BACK 切 ≥/≤");
+        let rar = Kind::Rarity as usize;
+        w.f.csel = rar;
+        let before = w.f.conds[rar].ge;
+        w.handle_filter(Act { back: true, ..Act::default() });
+        assert_eq!(w.f.conds[rar].ge, before, "选项类 BACK 不响应");
+    }
+
+    /// 十字键左右在结果区 / 动作区彻底无作用（用户按键表：仅用于筛选项目调整）
+    #[test]
+    fn dpad_left_right_do_nothing_outside_conditions() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.refresh_views();
+        w.f.focus = Focus::Result;
+        w.f.rsel = 1;
+        w.handle_filter(Act { left: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Result, "结果区十字键左无作用");
+        w.handle_filter(Act { right: true, ..Act::default() });
+        assert_eq!(w.f.focus, Focus::Result, "结果区十字键右无作用");
+        w.f.focus = Focus::Act;
+        w.f.act = 2;
+        w.handle_filter(Act { left: true, ..Act::default() });
+        assert_eq!(w.f.act, 2, "动作区十字键左无作用");
+        w.handle_filter(Act { right: true, ..Act::default() });
+        assert_eq!(w.f.act, 2, "动作区十字键右无作用");
     }
 
     #[test]
