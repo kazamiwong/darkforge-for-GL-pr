@@ -385,7 +385,8 @@ fn load_filter(w: &mut Workshop) {
         w.f.asc = asc;
         w.f.conds = conds;
         for c in &mut w.f.conds {
-            if c.kind == Kind::School || c.kind == Kind::Status { c.set.clear(); }
+            // 旧版多选的 set 残留一律清掉（词条现在按显示项单选，流派 / 异常是单选）
+            if matches!(c.kind, Kind::Spec | Kind::School | Kind::Status) { c.set.clear(); }
         }
         w.f.csel = 0;
         w.f.ctop = 0;
@@ -416,7 +417,8 @@ pub(super) struct Cond {
     num: f32,
     /// 副阈值（右，-1 = 没填）
     num2: f32,
-    /// 多选项（词条、流派、异常）
+    /// 旧版「词条多选」的遗留存储：现在词条按当前显示项单选（matches 只认 idx），这里只在预设里读写不参与匹配，
+    /// 加载时把三类多选残留清空。字段保留是为了预设格式不变（审查报告 F3）。
     set: Vec<String>,
     /// 单选项（稀有度、类别、具体类型等）
     idx: usize,
@@ -563,8 +565,15 @@ impl FilterState {
         let Some(c) = self.conds.get_mut(i) else { return };
         if c.kind.numeric() {
             let top = if c.kind == Kind::Level { 5.0 } else { f32::MAX };
-            if bound == 0 { c.num = (c.num + d as f32 * c.kind.step()).clamp(0.0, top); }
-            else { c.num2 = (c.num2 + d as f32 * c.kind.step()).clamp(0.0, top); }
+            if bound == 0 {
+                c.num = (c.num + d as f32 * c.kind.step()).clamp(0.0, top);
+            } else if c.num2 < 0.0 {
+                // 副阈值没填（-1）：减号不动，加号先变成 0 再按步长走
+                // （原来 -1 ± 步长会变成 0 / 9，「没填」和「填了 0」混在一起，见审查报告 F9）
+                if d > 0 { c.num2 = 0.0; }
+            } else {
+                c.num2 = (c.num2 + d as f32 * c.kind.step()).clamp(0.0, top);
+            }
         } else {
             c.idx = c.idx.saturating_add_signed(d as isize).min(max_idx);
         }
@@ -573,13 +582,6 @@ impl FilterState {
         else if c.kind == Kind::School { crate::dlog(&format!("filter cond school idx={}", c.idx)); }
         self.log_phys(i, "调值");
         self.log_overlimit(i, "调值");
-    }
-
-    fn toggle_set(&mut self, i: usize, key: String) {
-        self.ensure();
-        let Some(c) = self.conds.get_mut(i) else { return };
-        if let Some(p) = c.set.iter().position(|x| x == &key) { c.set.remove(p); }
-        else { c.set.push(key); }
     }
 
     pub(super) fn toggle_sort_menu(&mut self) {
@@ -794,12 +796,10 @@ impl FilterState {
         }
         if self.conds.get(Kind::Overlimit as usize).is_some_and(|c| c.on) {
             let active: Vec<String> = self.conds.iter().filter(|c| c.on).map(|c| format!("{:?}", c.kind)).collect();
-            let passed: Vec<String> = out.iter().filter_map(|&i| s.weapons.get(i))
-                .map(|w| format!("{}({})", w.idx, crate::data_mox_filter::overlimit_pct(w).round() as i32))
-                .collect();
+            // 诊断日志：只记统计（原来把每件通过的武器都列进去，878 件时单条几十 KB，不符合低量日志的定位）
             crate::dlog(&format!(
-                "筛选超限结果：同时生效={} 启用条件={:?} 通过={} 武器={:?}",
-                self.and, active, out.len(), passed
+                "筛选超限结果：同时生效={} 启用条件={:?} 通过={}",
+                self.and, active, out.len()
             ));
         }
         let k = self.key();
@@ -928,21 +928,9 @@ impl Workshop {
                 if a.lb { self.f.bound = 1; self.f.step_clamped(self.f.csel, 1, -1, max_idx); }
                 if a.rb { self.f.bound = 1; self.f.step_clamped(self.f.csel, 1, 1, max_idx); }
                 if a.b { self.reqs.push(Req::Close); return; }
-                if a.a {
-                    let kind = self.f.conds.get(self.f.csel).map(|c| c.kind);
-                    if let Some(kind) = kind {
-                        if kind == Kind::Spec {
-                            let choices = self.f.choices(self.f.csel, self.snap.as_ref(), self.lang().min(1), &self.codex, self.snap_gen);
-                            let idx = self.f.conds.get(self.f.csel).map_or(0, |c| c.idx).min(choices.len().saturating_sub(1));
-                            if let Some(key) = choices.get(idx).cloned() {
-                                self.f.toggle_set(self.f.csel, key);
-                                if let Some(c) = self.f.conds.get_mut(self.f.csel) { c.on = true; }
-                            }
-                        } else {
-                            self.f.toggle_enable(self.f.csel);
-                        }
-                    }
-                }
+                // 词条条件按当前显示的候选直接参与筛选（matches 只认 idx），A 和其它条件一样是开关；
+                // 旧版「往 set 里勾选」的逻辑已删（审查报告 F3）
+                if a.a { self.f.toggle_enable(self.f.csel); }
                 if a.x { self.f.clear_one(self.f.csel); }
                 if a.y { self.f.clear_all(); }
             }
@@ -1815,6 +1803,40 @@ mod tests {
         let physb = Kind::PhysB as usize;
         w.f.step_clamped(physb, 0, 1, usize::MAX);
         assert_eq!(w.f.conds[physb].num, 10.0, "物理基础仍保持步长 10");
+    }
+
+    /// 副阈值没填（-1）时：减号保持没填，加号先变 0 再按步长走（审查报告 F9）
+    #[test]
+    fn bonus_threshold_steps_from_zero_and_minus_leaves_unset() {
+        let mut w = Workshop::default();
+        w.f.ensure();
+        let i = Kind::PhysB as usize;
+        w.f.conds[i].num2 = -1.0;
+        w.f.step_clamped(i, 1, -1, usize::MAX);
+        assert_eq!(w.f.conds[i].num2, -1.0, "没填时按减号保持没填");
+        w.f.step_clamped(i, 1, 1, usize::MAX);
+        assert_eq!(w.f.conds[i].num2, 0.0, "没填时按加号先变 0");
+        w.f.step_clamped(i, 1, 1, usize::MAX);
+        assert_eq!(w.f.conds[i].num2, 10.0, "再按加号按步长走");
+        w.f.step_clamped(i, 1, -1, usize::MAX);
+        assert_eq!(w.f.conds[i].num2, 0.0, "填了以后减号正常退，不会再回到没填");
+    }
+
+    /// 词条条件和其它条件一样，A 是开关；不再往遗留 set 里勾选（审查报告 F3）
+    #[test]
+    fn spec_a_key_toggles_the_switch_like_other_conditions() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        let i = Kind::Spec as usize;
+        w.f.focus = Focus::Cond;
+        w.f.csel = i;
+        w.handle_filter(Act { a: true, ..Act::default() });
+        assert!(w.f.conds[i].on, "A 打开词条条件");
+        assert!(w.f.conds[i].set.is_empty(), "A 不再往遗留 set 里写东西");
+        w.handle_filter(Act { a: true, ..Act::default() });
+        assert!(!w.f.conds[i].on, "再按 A 是关");
     }
 
     #[test]
