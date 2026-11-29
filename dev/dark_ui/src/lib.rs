@@ -203,21 +203,11 @@ fn root() -> PathBuf {
     p.ancestors().nth(3).map(|x| x.to_path_buf()).unwrap_or_default()
 }
 
+/// 按键 / 扳机板：手柄原始按键位 + 扳机借用的两位。左摇杆不进这块板（它有自己的一块，见 nav_bits），
+/// 否则会撞上左扳机（0x0400）和 BACK / L3 / R3 的原始按键位。
 fn pad_buttons() -> u16 {
     let Some(s) = hooks::read_pad() else { return 0 };
     let mut b = s.buttons;
-    if s.ly > STICK {
-        b |= PN_UP;
-    }
-    if s.ly < -STICK {
-        b |= PN_DOWN;
-    }
-    if s.lx < -STICK {
-        b |= PN_LEFT;
-    }
-    if s.lx > STICK {
-        b |= PN_RIGHT;
-    }
     if s.lt > 100 {
         b |= ui::P_LT;
     }
@@ -225,6 +215,28 @@ fn pad_buttons() -> u16 {
         b |= ui::P_RT;
     }
     b
+}
+
+/// 左摇杆推到底的方向（独立小板：与按键 / 扳机的位板分开，互不干扰）
+fn nav_bits(lx: i16, ly: i16) -> u16 {
+    let mut n = 0;
+    if ly > STICK {
+        n |= PN_UP;
+    }
+    if ly < -STICK {
+        n |= PN_DOWN;
+    }
+    if lx < -STICK {
+        n |= PN_LEFT;
+    }
+    if lx > STICK {
+        n |= PN_RIGHT;
+    }
+    n
+}
+
+fn pad_nav() -> u16 {
+    hooks::read_pad().map_or(0, |s| nav_bits(s.lx, s.ly))
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -354,6 +366,8 @@ struct App {
     ver_logged: bool,
     res_ver: u32,
     pad_prev: u16,
+    /// 摇杆小板上一帧的位（连发 / 按下沿用）
+    pad_prev_nav: u16,
     /// 开窗口时还按着工坊用的键盘键（比如选菜单的回车）：全松开以前不收键盘
     kb_wait: bool,
     rep_at: Option<Instant>,
@@ -385,6 +399,7 @@ impl App {
             ver_logged: false,
             res_ver: 0,
             pad_prev: 0,
+            pad_prev_nav: 0,
             kb_wait: false,
             rep_at: None,
             frame: 0,
@@ -405,14 +420,17 @@ impl App {
         self.closed_at = Instant::now();
     }
 
-    /// 手柄：按下的那一下（十字键 / 摇杆按住会连发）
-    fn pad_pressed(&mut self) -> u16 {
-        let now = pad_buttons();
-        let pressed = now & !self.pad_prev;
-        let dirs = P_UP | P_DOWN | P_LEFT | P_RIGHT | PN_UP | PN_DOWN | PN_LEFT | PN_RIGHT;
-        let held = now & dirs;
+    /// 手柄：按下的那一下（十字键 / 摇杆按住会连发）。返回（按键扳机板, 摇杆板），连发节奏两块板共用一套
+    fn pad_pressed(&mut self) -> (u16, u16) {
+        let (now_b, now_n) = (pad_buttons(), pad_nav());
+        let dirs_b = P_UP | P_DOWN | P_LEFT | P_RIGHT;
+        let dirs_n = PN_UP | PN_DOWN | PN_LEFT | PN_RIGHT;
+        let pressed = now_b & !self.pad_prev;
+        let pressed_n = now_n & !self.pad_prev_nav;
+        let held = (now_b & dirs_b) | (now_n & dirs_n);
+        let prev_held = (self.pad_prev & dirs_b) | (self.pad_prev_nav & dirs_n);
         let mut rep = 0;
-        if held != 0 && held == self.pad_prev & dirs {
+        if held != 0 && held == prev_held {
             match self.rep_at {
                 Some(t) if t.elapsed() >= REPEAT_EVERY => {
                     rep = held;
@@ -424,8 +442,9 @@ impl App {
         } else {
             self.rep_at = None;
         }
-        self.pad_prev = now;
-        pressed | rep
+        self.pad_prev = now_b;
+        self.pad_prev_nav = now_n;
+        (pressed | (rep & dirs_b), pressed_n | (rep & dirs_n))
     }
 
     /// 读快照 / 结果（几帧一次）
@@ -543,7 +562,7 @@ impl ImguiRenderLoop for App {
         // 刚关窗口：手柄、键、鼠标都松开了才放行游戏输入（最多等 RELEASE_MAX，防止漏了松开的消息一直挡着）
         if self.release_wait && !self.open {
             use hudhook::imgui::MouseButton;
-            let held = pad_buttons() != 0 || ui::KB_KEYS.iter().any(|&k| ui.is_key_down(k)) || [MouseButton::Left, MouseButton::Right].iter().any(|&b| ui.is_mouse_down(b));
+            let held = (pad_buttons() | pad_nav()) != 0 || ui::KB_KEYS.iter().any(|&k| ui.is_key_down(k)) || [MouseButton::Left, MouseButton::Right].iter().any(|&b| ui.is_mouse_down(b));
             if !held || self.closed_at.elapsed() > RELEASE_MAX {
                 self.release_wait = false;
             }
@@ -577,6 +596,7 @@ impl ImguiRenderLoop for App {
             self.ws.set_mode(mode);
             self.ws.snap = None;
             self.pad_prev = pad_buttons(); // 打开时还按着的（选菜单的 A）不算
+            self.pad_prev_nav = pad_nav();
             self.kb_wait = ui::KB_KEYS.iter().any(|&k| ui.is_key_down(k)); // 键盘同样：松开以前不算
             self.res_ver = api.get(1).0;
             self.snap_ver = 0;
@@ -597,11 +617,11 @@ impl ImguiRenderLoop for App {
         if self.frame % 6 == 0 || self.ws.waiting || self.ws.snap.is_none() || self.ws.loading() || (self.ws.page == 1 && self.ws.preview.is_none()) {
             self.poll();
         }
-        let pressed = self.pad_pressed();
+        let (pressed, nav_pressed) = self.pad_pressed();
         if self.kb_wait && !ui::KB_KEYS.iter().any(|&k| ui.is_key_down(k)) {
             self.kb_wait = false;
         }
-        let act = Workshop::keys(ui, pressed, self.ws.typing() || self.kb_wait);
+        let act = Workshop::keys(ui, pressed, nav_pressed, self.ws.typing() || self.kb_wait);
         let screen = ui.io().display_size;
         self.tex.begin_frame();
         self.ws.frame(ui, &mut self.tex, act, screen);
@@ -695,4 +715,23 @@ pub unsafe extern "system" fn DllMain(hmodule: hudhook::windows::Win32::Foundati
         });
     }
     BOOL(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 摇杆小板只放四个摇杆方向。位值与按键板上的位相同是允许的（XInput 16 位全占满了），
+    /// 分离靠两块板：pad_buttons() 不写摇杆位、keys() 只从 nav_pressed 读摇杆位——
+    /// 按键 / 扳机 / 摇杆互不串线（撞位导致摇杆推右变切页，见审查报告 F1）
+    #[test]
+    fn nav_bits_stay_on_their_own_board() {
+        assert_eq!(nav_bits(0, 0), 0, "摇杆居中 = 没有方向");
+        assert_eq!(nav_bits(STICK + 1, 0), PN_RIGHT);
+        assert_eq!(nav_bits(-STICK - 1, 0), PN_LEFT);
+        assert_eq!(nav_bits(0, STICK + 1), PN_UP);
+        assert_eq!(nav_bits(0, -STICK - 1), PN_DOWN);
+        assert_eq!(nav_bits(i16::MAX, i16::MAX), PN_UP | PN_RIGHT, "右上同时推 = 两个方向");
+        assert_eq!(nav_bits(i16::MIN, i16::MIN), PN_DOWN | PN_LEFT, "左下同时推 = 两个方向");
+    }
 }

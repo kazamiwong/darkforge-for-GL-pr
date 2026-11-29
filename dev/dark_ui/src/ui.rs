@@ -106,7 +106,8 @@ pub const P_Y: u16 = 0x8000;
 /// 扳机（XInput 里是模拟量，lib.rs 按到一半以上算按下，借 XInput 没用的两位）
 pub const P_LT: u16 = 0x0400;
 pub const P_RT: u16 = 0x0800;
-/// 手柄左摇杆推到底：独立导航位，不和十字键的方向位混用
+/// 手柄左摇杆推到底：独立导航小板（lib.rs 的 nav_bits 单独一块位板，与按键 / 扳机的板互不干扰；
+/// 这几个位值与 XInput 的 BACK / L3 / R3 原始按键位相同，但只在摇杆小板里用，按键板不写它们）
 pub const PN_UP: u16 = 0x0020;
 pub const PN_DOWN: u16 = 0x0040;
 pub const PN_LEFT: u16 = 0x0080;
@@ -841,7 +842,7 @@ impl Workshop {
     // ------------------------------------------------------------ 操作
     /// 手柄（按下的那一下 + 连发，lib.rs 算好）、键盘合成这一帧的操作
     /// typing = 正在往输入框里打字（键盘这时不当操作，手柄照常）
-    pub fn keys(ui: &Ui, pressed: u16, typing: bool) -> Act {
+    pub fn keys(ui: &Ui, pressed: u16, nav_pressed: u16, typing: bool) -> Act {
         // 方向键按住连发（翻列表）；其他键按一下只算一下：按住回车不会一路点到确定（以前 ImGui 默认连发，每 50 毫秒算按一次）
         let k = |key: Key| !typing && ui.is_key_pressed(key);
         let once = |key: Key| !typing && ui.is_key_pressed_no_repeat(key);
@@ -851,10 +852,10 @@ impl Workshop {
             down: pressed & P_DOWN != 0 || k(Key::DownArrow),
             left: pressed & P_LEFT != 0 || k(Key::LeftArrow),
             right: pressed & P_RIGHT != 0 || k(Key::RightArrow),
-            nav_up: pressed & PN_UP != 0 || k(Key::W),
-            nav_down: pressed & PN_DOWN != 0 || k(Key::S),
-            nav_left: pressed & PN_LEFT != 0 || k(Key::A),
-            nav_right: pressed & PN_RIGHT != 0 || k(Key::D),
+            nav_up: nav_pressed & PN_UP != 0 || k(Key::W),
+            nav_down: nav_pressed & PN_DOWN != 0 || k(Key::S),
+            nav_left: nav_pressed & PN_LEFT != 0 || k(Key::A),
+            nav_right: nav_pressed & PN_RIGHT != 0 || k(Key::D),
             lb: pressed & P_LB != 0 || once(Key::PageUp),
             rb: pressed & P_RB != 0 || once(Key::PageDown),
             a: pressed & P_A != 0 || once(Key::Enter) || once(Key::KeypadEnter) || once(Key::Space),
@@ -1119,16 +1120,17 @@ impl Workshop {
         let mut out = Act::default();
         let io = ui.io();
         let p = io.mouse_pos;
-        // 筛选页的批量确认用 f.pending，也要像其它页的 self.confirm 一样挡住底层点击
+        // 筛选页的批量确认用 f.pending，也要像其它页的 self.confirm 一样挡住底层点击；
+        // 筛选页自己的排序菜单（f.sort_menu）同样按菜单模态处理，和原仓库排序菜单一个规矩
         let confirm = self.confirm || (self.page == 6 && ui_mox_filter::confirm_pending(self));
-        let (picker, menu) = (self.picker.is_some(), self.sort_menu.is_some());
+        let (picker, menu) = (self.picker.is_some(), self.sort_menu.is_some() || self.f.sort_menu_open());
         let allowed = |h: Hit| {
             if confirm {
                 matches!(h, Hit::Ok | Hit::Cancel)
             } else if picker {
                 matches!(h, Hit::PRow(_) | Hit::Area(Scroll::Pick) | Hit::Bar(Scroll::Pick) | Hit::Guide(_))
             } else if menu {
-                matches!(h, Hit::SortRow(_) | Hit::SortBtn | Hit::Guide(_))
+                matches!(h, Hit::SortRow(_) | Hit::SortBtn | Hit::Guide(_) | Hit::FSortRow(_) | Hit::FSortBtn)
             } else {
                 true
             }
@@ -1159,6 +1161,11 @@ impl Workshop {
         // 排序的下拉菜单开着：点别处只是关掉它
         if self.sort_menu.is_some() && hit.is_none() {
             self.sort_menu = None;
+            return out;
+        }
+        // 筛选页的排序菜单同理：菜单开着点菜单以外（会被 allowed 过滤成 None）只关菜单
+        if self.page == 6 && self.f.sort_menu_open() && hit.is_none() {
+            self.f.close_sort_menu();
             return out;
         }
         // 点空白处、滚动条不把列表拉回选中的行

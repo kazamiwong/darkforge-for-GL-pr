@@ -566,6 +566,16 @@ impl FilterState {
         };
     }
 
+    /// 筛选页排序菜单开着没有（ui.rs 的鼠标模态判定用）
+    pub(super) fn sort_menu_open(&self) -> bool {
+        self.sort_menu.is_some()
+    }
+
+    /// 关掉筛选页排序菜单（点了菜单以外的地方）
+    pub(super) fn close_sort_menu(&mut self) {
+        self.sort_menu = None;
+    }
+
     fn ensure_sort_top(&mut self, cur: usize) {
         let top = self.sort_top.min(SORT_N - SORT_VIS);
         if cur < top {
