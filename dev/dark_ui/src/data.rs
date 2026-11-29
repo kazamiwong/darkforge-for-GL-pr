@@ -444,6 +444,31 @@ fn unesc(s: &str) -> String {
     s.replace("\\n", "\n")
 }
 
+/// m 行 res 列（流派名）专用的完整还原：core 侧 esc 转义了 \\ \t \n \r 四种，这里对应还原。
+/// 搜索文字那路的 unesc 只还原 \n（生成约定不同），不共用（审查报告 F8）。
+fn unesc_res(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(x) => {
+                    out.push('\\');
+                    out.push(x);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn csv_f32(s: &str) -> [f32; 5] {
     std::array::from_fn(|i| s.split(',').nth(i).and_then(|x| x.parse().ok()).unwrap_or(0.0))
 }
@@ -581,7 +606,7 @@ impl Snap {
                         status: n(19).clamp(0, 127) as u8,
                         status_vals: [0.0; 7],
                         status_first: 0,
-                        res: s(20).split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
+                        res: f.get(20).map(|x| unesc_res(x)).unwrap_or_default().split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
                     });
                 }
                 "ms" if f.len() >= 4 => {

@@ -366,9 +366,12 @@ fn set_tip(w: &mut Workshop, ok: bool, text: String) {
 fn save_filter(w: &mut Workshop) {
     w.f.ensure();
     let path = preset_path();
+    // 先写 .tmp 再换名（照弃置名单 discard_save 的写法）：写到一半失败不会留下半个文件（审查报告 F6）
+    let tmp = path.with_extension("txt.tmp");
     let ok = path.parent()
         .and_then(|p| fs::create_dir_all(p).ok())
-        .and_then(|_| fs::write(&path, serialize_preset(&w.f)).ok())
+        .and_then(|_| fs::write(&tmp, serialize_preset(&w.f)).ok())
+        .and_then(|_| fs::rename(&tmp, &path).ok())
         .is_some();
     // 诊断日志：预设保存结果，供导出诊断包还原玩家当时的筛选与排序设置。
     crate::dlog(&format!("filter preset save ok={} sort_item={} asc={}", ok as u8, w.f.sort, w.f.asc));
@@ -1820,6 +1823,26 @@ mod tests {
         assert_eq!(w.f.conds[i].num2, 10.0, "再按加号按步长走");
         w.f.step_clamped(i, 1, -1, usize::MAX);
         assert_eq!(w.f.conds[i].num2, 0.0, "填了以后减号正常退，不会再回到没填");
+    }
+
+    /// 重算（data_busy）期间批量确认弹窗开着：按 B 是取消弹窗，不是关工坊（审查报告 F10）
+    #[test]
+    fn b_cancels_pending_dialog_while_metrics_are_computing() {
+        let mut w = Workshop::default();
+        let mut t = String::from("lang\t0\n");
+        t += &line(1, 3, 100.0, 100.0, 5.0); // 没有 mdone：数值还没算完
+        w.set_snap(Snap::parse(&t));
+        w.page = 6;
+        w.f.ensure();
+        w.f.confirm_metrics();
+        w.f.metrics_asked = true; // data_busy = 问过 && 没算完
+        w.f.pending = Some(1);
+        w.handle(Act { b: true, ..Act::default() });
+        assert!(w.f.pending.is_none(), "按 B 取消弹窗");
+        assert!(w.reqs.iter().all(|r| !matches!(r, Req::Close)), "不该关工坊");
+        // 没有弹窗时重算期间按 B 仍然是关工坊
+        w.handle(Act { b: true, ..Act::default() });
+        assert!(w.reqs.iter().any(|r| matches!(r, Req::Close)), "没弹窗时 B 关工坊");
     }
 
     /// 词条条件和其它条件一样，A 是开关；不再往遗留 set 里勾选（审查报告 F3）

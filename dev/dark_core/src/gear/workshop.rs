@@ -1227,11 +1227,22 @@ fn details(d: &Defs, st: &St, pgd: &PlayerGameData, want: &str, armor: &[IhArmor
             }
             Want::O(src, k, tgts) => option_lines(d, st, lang, src, k, &tgts, &mut out),
             Want::S => with(|w| w.search_pos = Some(0)),
-            Want::M => with(|w| {
-                w.metric_pos = Some(0);
-                w.metric_start = Some(Instant::now());
-                log(&format!("筛选：开始计算 {} 把武器数值", weapons.len()));
-            }),
+            Want::M => {
+                // 参数表没载入（游戏没准备好）就直接回错误，不排队算数值：
+                // 原来会一直空转，筛选页永远「计算中」（审查报告 F7）
+                if unsafe { SoloParamRepository::instance() }.is_err() {
+                    let msg = ["未读取到参数，请退出重新打开装备工坊", "Parameters not loaded. Exit and reopen the workshop."];
+                    let lang = ui_lang();
+                    with(|w| w.result = (w.result.0 + 1, format!("err\t{}", msg[lang])));
+                    log("筛选：未读取到参数，没开始算数值");
+                } else {
+                    with(|w| {
+                        w.metric_pos = Some(0);
+                        w.metric_start = Some(Instant::now());
+                    });
+                    log(&format!("筛选：开始计算 {} 把武器数值", weapons.len()));
+                }
+            }
         }
     }
     out

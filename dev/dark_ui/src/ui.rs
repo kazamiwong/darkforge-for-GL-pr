@@ -888,8 +888,13 @@ impl Workshop {
         };
         let data_busy = self.page == 6 && ui_mox_filter::data_busy(self);
         if self.waiting || data_busy || self.snap.is_none() {
+            // 重算（data_busy）期间弹窗开着：按 B 是取消弹窗，不是关整个工坊（审查报告 F10）
             if a.b && !self.waiting {
-                self.reqs.push(Req::Close);
+                if self.page == 6 && self.f.pending.is_some() {
+                    self.f.pending = None;
+                } else {
+                    self.reqs.push(Req::Close);
+                }
             }
             return;
         }
