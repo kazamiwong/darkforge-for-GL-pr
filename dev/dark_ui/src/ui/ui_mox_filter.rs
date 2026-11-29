@@ -911,6 +911,8 @@ impl Workshop {
                     if csel + 1 >= F_CONDS { self.f.focus = Focus::Result; }
                     else { self.f.csel += 1; }
                 }
+                // 高亮上下移动时视口跟随：选到屏幕外的条目也能看见（排序菜单同款行为）
+                fit_top(&mut self.f.ctop, self.f.csel, F_VIS, F_CONDS, true);
                 // LB/RB 和摇杆左右同效：只做左右切换（用户 2026-11-29 重述的按键表）
                 if a.nav_left || a.lb { self.f.focus = Focus::Tool; self.f.tool = 0; }
                 if a.nav_right || a.rb { self.f.focus = Focus::Result; }
@@ -934,6 +936,8 @@ impl Workshop {
                 self.f.rsel = self.f.rsel.min(n.saturating_sub(1));
                 if up { self.f.rsel = self.f.rsel.saturating_sub(1); }
                 if down { self.f.rsel = (self.f.rsel + 1).min(n.saturating_sub(1)); }
+                // 高亮上下移动时视口跟随（条件列表同款）
+                fit_top(&mut self.f.top, self.f.rsel, RESULT_VIS, n, true);
                 // 十字键左右在结果区无作用（用户按键表：仅用于筛选项目调整），左右切换走摇杆 / LB/RB
                 if a.nav_left || a.lb { self.f.focus = Focus::Cond; }
                 if a.nav_right || a.rb || a.a { self.f.focus = Focus::Act; }
@@ -2328,6 +2332,59 @@ mod tests {
         // 没有快照时给默认帧
         let empty = Workshop::default().filter_frame();
         assert!(empty.rows.is_empty() && empty.detail.is_none() && empty.metrics_done.is_none());
+    }
+
+    /// 条件列表高亮上下移动时视口跟随：选到屏幕外的条目要滚进来（实机反馈，排序菜单同款行为）
+    #[test]
+    fn condition_list_follows_the_highlight() {
+        let mut w = Workshop::default();
+        w.set_snap(snap());
+        w.page = 6;
+        w.f.ensure();
+        w.f.focus = Focus::Cond;
+        w.f.csel = 0;
+        w.f.ctop = 0;
+        for _ in 0..15 {
+            w.handle_filter(Act { down: true, ..Act::default() });
+        }
+        assert_eq!(w.f.csel, 15);
+        assert_eq!(w.f.ctop, 7, "csel=15 超出一屏 9 行，视口应跟到 7");
+        assert!(w.f.csel >= w.f.ctop && w.f.csel < w.f.ctop + F_VIS, "高亮必须在视口内");
+        for _ in 0..15 {
+            w.handle_filter(Act { up: true, ..Act::default() });
+        }
+        assert_eq!(w.f.csel, 0);
+        assert_eq!(w.f.ctop, 0, "回到顶上视口也回位");
+    }
+
+    /// 结果列表高亮上下移动时视口跟随（条件列表同款）
+    #[test]
+    fn result_list_follows_the_highlight() {
+        let mut w = Workshop::default();
+        let mut t = String::from("lang\t0\n");
+        for k in 1..=30u32 {
+            t += &line(k, 3, 100.0, 100.0, 5.0);
+        }
+        t += "mdone\n";
+        w.set_snap(Snap::parse(&t));
+        w.page = 6;
+        w.f.ensure();
+        w.refresh_views();
+        assert_eq!(w.v_filter.len(), 30);
+        w.f.focus = Focus::Result;
+        w.f.rsel = 0;
+        w.f.top = 0;
+        for _ in 0..20 {
+            w.handle_filter(Act { down: true, ..Act::default() });
+        }
+        assert_eq!(w.f.rsel, 20);
+        assert_eq!(w.f.top, 12, "rsel=20 超出一屏 9 行，视口应跟到 12");
+        assert!(w.f.rsel >= w.f.top && w.f.rsel < w.f.top + RESULT_VIS, "高亮必须在视口内");
+        for _ in 0..20 {
+            w.handle_filter(Act { up: true, ..Act::default() });
+        }
+        assert_eq!(w.f.rsel, 0);
+        assert_eq!(w.f.top, 0, "回到顶上视口也回位");
     }
 
     /// 十字键左右在结果区 / 动作区彻底无作用（用户按键表：仅用于筛选项目调整）
