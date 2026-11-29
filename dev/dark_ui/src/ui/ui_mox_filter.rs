@@ -355,7 +355,6 @@ fn reset_filter_default(f: &mut FilterState) {
     f.ctop = 0;
     f.top = 0;
     f.rsel = 0;
-    f.bound = 0;
     f.sort_menu = None;
 }
 
@@ -395,7 +394,6 @@ fn load_filter(w: &mut Workshop) {
         w.f.ctop = 0;
         w.f.top = 0;
         w.f.rsel = 0;
-        w.f.bound = 0;
         w.f.sort_menu = None;
         true
     } else {
@@ -418,7 +416,8 @@ pub(super) struct Cond {
     ge: bool,
     /// 主阈值（左）
     num: f32,
-    /// 副阈值（右，-1 = 没填）
+    /// 预设格式兼容保留，恒 -1，不再使用：31 项筛选每项只有一个阈值（用户 2026-11-29 复核确认，
+    /// 旧版行内第二阈值判定为编写错误已删；字段留着是为了 1.0.0 预设格式不变）
     num2: f32,
     /// 旧版「词条多选」的遗留存储：现在词条按当前显示项单选（matches 只认 idx），这里只在预设里读写不参与匹配，
     /// 加载时把三类多选残留清空。字段保留是为了预设格式不变（审查报告 F3）。
@@ -464,8 +463,6 @@ pub(crate) struct FilterState {
     /// 条件行选中（0..F_CONDS）
     pub(super) csel: usize,
     pub(super) ctop: usize,
-    /// 当前编辑的数值绑定：0 左、1 右
-    pub(super) bound: usize,
     /// 结果列表选中
     pub(super) rsel: usize,
     pub(super) top: usize,
@@ -515,8 +512,8 @@ impl FilterState {
         let Some(c) = self.conds.get(i) else { return };
         if c.kind != Kind::PhysB { return; }
         crate::dlog(&format!(
-            "筛选：物理基础 {} 启用{} 基础{} 加成{}",
-            action, c.on, c.num, c.num2
+            "筛选：物理基础 {} 启用{} 阈值{}",
+            action, c.on, c.num
         ));
     }
 
@@ -525,8 +522,8 @@ impl FilterState {
         let Some(c) = self.conds.get(i) else { return };
         if c.kind != Kind::Overlimit { return; }
         crate::dlog(&format!(
-            "超限条件：{} 启用={} 比较符={} 阈值={} 副阈值={}",
-            action, c.on, if c.ge { ">=" } else { "<=" }, c.num, c.num2
+            "超限条件：{} 启用={} 比较符={} 阈值={}",
+            action, c.on, if c.ge { ">=" } else { "<=" }, c.num
         ));
     }
 
@@ -546,14 +543,12 @@ impl FilterState {
         if let Some(c) = self.conds.get_mut(i) {
             *c = Cond { kind: c.kind, ..Cond::default() };
         }
-        self.bound = 0;
         self.log_phys(i, "清除");
         self.log_overlimit(i, "清除");
     }
     pub(super) fn clear_all(&mut self) {
         self.ensure();
         for c in &mut self.conds { *c = Cond { kind: c.kind, ..Cond::default() }; }
-        self.bound = 0;
         self.log_phys(Kind::PhysB as usize, "清除筛选");
     }
 
@@ -563,20 +558,13 @@ impl FilterState {
         self.choices(i, s, l, codex, snap_gen).len().saturating_sub(1)
     }
 
-    pub(super) fn step_clamped(&mut self, i: usize, bound: usize, d: i32, max_idx: usize) {
+    pub(super) fn step_clamped(&mut self, i: usize, d: i32, max_idx: usize) {
         self.ensure();
         let Some(c) = self.conds.get_mut(i) else { return };
         if c.kind.numeric() {
+            // 31 项筛选每项只有一个阈值（用户 2026-11-29 复核确认；旧版行内第二阈值已删）
             let top = if c.kind == Kind::Level { 5.0 } else { f32::MAX };
-            if bound == 0 {
-                c.num = (c.num + d as f32 * c.kind.step()).clamp(0.0, top);
-            } else if c.num2 < 0.0 {
-                // 副阈值没填（-1）：减号不动，加号先变成 0 再按步长走
-                // （原来 -1 ± 步长会变成 0 / 9，「没填」和「填了 0」混在一起，见审查报告 F9）
-                if d > 0 { c.num2 = 0.0; }
-            } else {
-                c.num2 = (c.num2 + d as f32 * c.kind.step()).clamp(0.0, top);
-            }
+            c.num = (c.num + d as f32 * c.kind.step()).clamp(0.0, top);
         } else {
             c.idx = c.idx.saturating_add_signed(d as isize).min(max_idx);
         }
@@ -721,18 +709,7 @@ impl FilterState {
                 if m.spell <= 0.0 && m.p_spell <= 0.0 { return false; }
                 cmp(if preview { m.p_spell } else { m.spell }, c.num)
             }
-            _ => {
-                let v = self.value_of(c, w, m, preview, l);
-                if cmp(v, c.num) { return true; }
-                c.num2 >= 0.0 && match c.kind {
-                    Kind::PhysB => cmp(m.atk(0, preview).1, c.num2),
-                    Kind::MagicB => cmp(m.atk(1, preview).1, c.num2),
-                    Kind::FireB => cmp(m.atk(2, preview).1, c.num2),
-                    Kind::ThunderB => cmp(m.atk(3, preview).1, c.num2),
-                    Kind::HolyB => cmp(m.atk(4, preview).1, c.num2),
-                    _ => false,
-                }
-            }
+            _ => cmp(self.value_of(c, w, m, preview, l), c.num),
         }
     }
 
@@ -927,8 +904,8 @@ impl Workshop {
                 if a.nav_right || a.rb { self.f.focus = Focus::Result; }
                 let l = self.lang().min(1);
                 let max_idx = self.f.max_idx(csel, self.snap.as_ref(), l, &self.codex, self.snap_gen);
-                if a.left { self.f.bound = 0; self.f.step_clamped(self.f.csel, 0, -1, max_idx); }
-                if a.right { self.f.bound = 0; self.f.step_clamped(self.f.csel, 0, 1, max_idx); }
+                if a.left { self.f.step_clamped(self.f.csel, -1, max_idx); }
+                if a.right { self.f.step_clamped(self.f.csel, 1, max_idx); }
                 if a.b { self.reqs.push(Req::Close); return; }
                 // BACK：数值类条件的 ≥/≤ 切换（选项类没有比较符，不响应）
                 if a.back && self.f.conds.get(self.f.csel).is_some_and(|c| c.kind.numeric()) {
@@ -978,12 +955,11 @@ impl Workshop {
     }
 
     /// 鼠标点击 +/− 时的统一入口：选项类条件限制在有效数量内
-    pub(super) fn filter_step(&mut self, i: usize, bound: usize, d: i32) {
+    pub(super) fn filter_step(&mut self, i: usize, d: i32) {
         let l = self.lang().min(1);
         let max_idx = self.f.max_idx(i.min(F_CONDS - 1), self.snap.as_ref(), l, &self.codex, self.snap_gen);
         self.f.csel = i.min(F_CONDS - 1);
-        self.f.bound = bound;
-        self.f.step_clamped(i, bound, d, max_idx);
+        self.f.step_clamped(i, d, max_idx);
     }
 
     /// 鼠标点左栏顶部按钮：显式把焦点落在 Tool 区
@@ -1252,14 +1228,7 @@ impl Workshop {
             let choices = self.f.choices(i, s, l, codex, self.snap_gen);
             let val = if c.kind.numeric() {
                 let mark = if c.ge { "≥" } else { "≤" };
-                if matches!(c.kind, Kind::PhysB | Kind::MagicB | Kind::FireB | Kind::ThunderB | Kind::HolyB) {
-                    let b = format!("{}{}{:.1}", self.t("基础", "Base"), mark, c.num);
-                    if c.num2 >= 0.0 {
-                        format!("{} {}{}{:.1}", b, self.t("加成", "Bonus"), mark, c.num2)
-                    } else {
-                        b
-                    }
-                } else if c.kind == Kind::Overlimit {
+                if c.kind == Kind::Overlimit {
                     format!("{}{:.0}", mark, c.num)
                 } else {
                     format!("{}{:.1}", mark, c.num)
@@ -1284,8 +1253,8 @@ impl Workshop {
             d.text_mid(x + w - 64.0, ry + F_ROWS / 2.0, 16.0, DIM, 1.0, "−");
             d.text_mid(x + w - 32.0, ry + F_ROWS / 2.0, 16.0, DIM, 1.0, "+");
             self.hit(x + w - 102.0, ry, 24.0, F_ROWS, Hit::FClear(i));
-            self.hit(x + w - 76.0, ry, step, F_ROWS, Hit::FStep(i, 0, -1));
-            self.hit(x + w - 44.0, ry, step, F_ROWS, Hit::FStep(i, 0, 1));
+            self.hit(x + w - 76.0, ry, step, F_ROWS, Hit::FStep(i, -1));
+            self.hit(x + w - 44.0, ry, step, F_ROWS, Hit::FStep(i, 1));
             // 行首「□/■」开关命中区宽 24：从这里 x+24 起步，消掉 2px 重叠（审查报告 F13）
             self.hit(x + 24.0, ry, w - 152.0, F_ROWS, Hit::FCond(i));
         }
@@ -1523,7 +1492,7 @@ pub(super) fn mouse(w: &mut Workshop, hit: Option<Hit>) -> bool {
         Some(Hit::FPreview) => { w.mouse_focus_tool(1); w.f.toggle_preview(); true }
         Some(Hit::FCond(i)) => { w.mouse_focus_cond(i); true }
         Some(Hit::FEnable(i)) => { w.mouse_focus_cond(i); w.f.toggle_enable(i); true }
-        Some(Hit::FStep(i, b, d)) => { w.mouse_focus_cond(i); w.filter_step(i, b, d); true }
+        Some(Hit::FStep(i, d)) => { w.mouse_focus_cond(i); w.filter_step(i, d); true }
         Some(Hit::FCmp(i)) => { w.mouse_focus_cond(i); w.f.toggle_cmp(i); true }
         Some(Hit::FClear(i)) => { w.mouse_focus_cond(i); w.f.clear_one(i); true }
         Some(Hit::FClearAll) => { w.mouse_focus_tool(4); w.f.clear_all(); true }
@@ -1801,31 +1770,14 @@ mod tests {
         w.f.ensure();
         for k in [Kind::PhysA, Kind::MagicA, Kind::FireA, Kind::ThunderA, Kind::HolyA, Kind::TotalAtk] {
             let idx = k as usize;
-            w.f.step_clamped(idx, 0, 1, usize::MAX);
+            w.f.step_clamped(idx, 1, usize::MAX);
             assert_eq!(w.f.conds[idx].num, 100.0, "{k:?} 的步长应为 100");
-            w.f.step_clamped(idx, 0, -1, usize::MAX);
+            w.f.step_clamped(idx, -1, usize::MAX);
             assert_eq!(w.f.conds[idx].num, 0.0);
         }
         let physb = Kind::PhysB as usize;
-        w.f.step_clamped(physb, 0, 1, usize::MAX);
+        w.f.step_clamped(physb, 1, usize::MAX);
         assert_eq!(w.f.conds[physb].num, 10.0, "物理基础仍保持步长 10");
-    }
-
-    /// 副阈值没填（-1）时：减号保持没填，加号先变 0 再按步长走（审查报告 F9）
-    #[test]
-    fn bonus_threshold_steps_from_zero_and_minus_leaves_unset() {
-        let mut w = Workshop::default();
-        w.f.ensure();
-        let i = Kind::PhysB as usize;
-        w.f.conds[i].num2 = -1.0;
-        w.f.step_clamped(i, 1, -1, usize::MAX);
-        assert_eq!(w.f.conds[i].num2, -1.0, "没填时按减号保持没填");
-        w.f.step_clamped(i, 1, 1, usize::MAX);
-        assert_eq!(w.f.conds[i].num2, 0.0, "没填时按加号先变 0");
-        w.f.step_clamped(i, 1, 1, usize::MAX);
-        assert_eq!(w.f.conds[i].num2, 10.0, "再按加号按步长走");
-        w.f.step_clamped(i, 1, -1, usize::MAX);
-        assert_eq!(w.f.conds[i].num2, 0.0, "填了以后减号正常退，不会再回到没填");
     }
 
     /// 重算（data_busy）期间批量确认弹窗开着：按 B 是取消弹窗，不是关工坊（审查报告 F10）
@@ -1921,7 +1873,7 @@ mod tests {
         w.f.ensure();
         w.f.and = true;
         let i = Kind::SpellPower as usize;
-        w.filter_step(i, 0, 1);
+        w.filter_step(i, 1);
         assert_eq!(w.f.conds[i].num, 100.0, "法术强度步长为 100");
         w.f.conds[i].on = true;
         w.f.conds[i].num = 300.0;
@@ -2034,14 +1986,14 @@ mod tests {
         w.f.ensure();
         let rar = Kind::Rarity as usize;
         w.f.conds[rar].idx = 4;
-        w.filter_step(rar, 0, 1);
+        w.filter_step(rar, 1);
         assert_eq!(w.f.conds[rar].idx, 4, "传说之后不能再加");
-        w.filter_step(rar, 0, -1);
+        w.filter_step(rar, -1);
         assert_eq!(w.f.conds[rar].idx, 3, "往回能到史诗");
 
         let lv = Kind::Level as usize;
         w.f.conds[lv].num = 5.0;
-        w.filter_step(lv, 0, 1);
+        w.filter_step(lv, 1);
         assert_eq!(w.f.conds[lv].num, 5.0, "强化等级最多 +5");
     }
 
@@ -2450,9 +2402,9 @@ mod tests {
         w.page = 6;
         w.f.ensure();
         let i = Kind::Overlimit as usize;
-        w.f.step_clamped(i, 0, 1, usize::MAX);
+        w.f.step_clamped(i, 1, usize::MAX);
         assert_eq!(w.f.conds[i].num, 1.0, "超限筛选步长应为 1");
-        w.f.step_clamped(i, 0, 1, usize::MAX);
+        w.f.step_clamped(i, 1, usize::MAX);
         assert_eq!(w.f.conds[i].num, 2.0);
     }
 

@@ -251,7 +251,7 @@ enum Hit {
     FPreview,
     FCond(usize),
     FEnable(usize),
-    FStep(usize, usize, i32),
+    FStep(usize, i32),
     FCmp(usize),
     FClear(usize),
     FClearAll,
