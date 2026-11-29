@@ -94,6 +94,22 @@ impl DedupLists {
     }
 }
 
+/// 绘制一帧筛选页要用的少量快照数据：整包克隆在 3000 件满额时每帧 2–3MB 不可接受（审查报告 F2 满额评估），
+/// 绘制前只抽画得到的行
+#[derive(Default)]
+struct FilterFrame {
+    /// 结果列表行：(列表行号, 武器)。可见窗口 ± 预加载余量
+    rows: Vec<(usize, Wpn)>,
+    /// 详情行的武器与数值；没选中或没有数值 = None
+    detail: Option<(Wpn, Metrics)>,
+    /// 已有数值的武器数（左栏「武器数量」）
+    count: usize,
+    /// 数值状态：None = 没有快照，Some(false) = 还没算完，Some(true) = 算完（左栏按钮文案用）
+    metrics_done: Option<bool>,
+    /// 选项行用的去重列表（缓存命中时带上；没赶上 = 空，那一帧显示「（无）」即可）
+    lists: DedupLists,
+}
+
 fn cat_of(t: u16) -> usize {
     match t { 50..=61 => 2, 65 | 67 | 69 | 90 => 3, _ => 1 }
 }
@@ -617,34 +633,30 @@ impl FilterState {
     }
 
     /// 去重列表走缓存（按快照代数）；缓存没赶上（数值没算完的那段 apply 没跑）就现算一份，不写回
-    fn dedup_lists(&self, snap_gen: u64, s: &Snap, l: usize) -> DedupLists {
+    fn dedup_lists(&self, snap_gen: u64, s: Option<&Snap>, l: usize) -> DedupLists {
         if let Some((g, lists)) = &self.lists_cache {
             if *g == snap_gen {
                 return lists.clone();
             }
         }
-        DedupLists::build(s, l)
+        s.map(|s| DedupLists::build(s, l)).unwrap_or_default()
     }
 
     fn choices(&self, i: usize, s: Option<&Snap>, l: usize, _codex: &Codex, snap_gen: u64) -> Vec<String> {
+        let lists = self.dedup_lists(snap_gen, s, l);
+        self.choices_from(i, &lists, l)
+    }
+
+    /// 选项行绘制用：直接用给定的去重列表构建（绘制帧里不再碰快照）
+    fn choices_from(&self, i: usize, lists: &DedupLists, l: usize) -> Vec<String> {
         let Some(c) = self.conds.get(i) else { return Vec::new() };
         match c.kind {
             Kind::Rarity => std::iter::once(any_name(l)).chain(RAR_NAME[l].iter().map(|x| x.to_string())).collect(),
             Kind::Wcat => std::iter::once(any_name(l)).chain(CAT_NAMES[l].iter().map(|x| x.to_string())).collect(),
-            Kind::Wtype => {
-                let Some(s) = s else { return vec![any_name(l)] };
-                let lists = self.dedup_lists(snap_gen, s, l);
-                std::iter::once(any_name(l)).chain(lists.types.iter().map(|t| wtype_name(*t, l).to_string())).collect()
-            }
+            Kind::Wtype => std::iter::once(any_name(l)).chain(lists.types.iter().map(|t| wtype_name(*t, l).to_string())).collect(),
             Kind::Assault => vec![any_name(l), if l == 0 { "是".into() } else { "Yes".into() }, if l == 0 { "否".into() } else { "No".into() }],
-            Kind::Spec => {
-                let Some(s) = s else { return Vec::new() };
-                self.dedup_lists(snap_gen, s, l).specs
-            }
-            Kind::School => {
-                let Some(s) = s else { return Vec::new() };
-                self.dedup_lists(snap_gen, s, l).schools
-            }
+            Kind::Spec => lists.specs.clone(),
+            Kind::School => lists.schools.clone(),
             Kind::Status => STATUS_NAMES[l].iter().map(|x| x.to_string()).collect(),
             Kind::Locked | Kind::Discard => vec![
                 if l == 0 { "不限".into() } else { "Any".into() },
@@ -1133,14 +1145,33 @@ impl Workshop {
         self.msg = Some((true, self.t("处理中……", "Working…").to_string()));
     }
 
+    /// 抽取这一帧绘制筛选页需要的少量快照数据：武器上限 3000（原仓库代码限制），整包克隆每帧 2–3MB
+    /// 不可接受（审查报告 F2 满额评估），这里只抽画得到的行
+    fn filter_frame(&self) -> FilterFrame {
+        let Some(s) = self.snap.as_ref() else { return FilterFrame::default() };
+        let n = self.v_filter.len();
+        let top = self.f.top.min(n.saturating_sub(RESULT_VIS));
+        let rows = window(top, RESULT_VIS, n, LIST_MARGIN)
+            .filter_map(|i| self.v_filter.get(i).and_then(|&p| s.weapons.get(p).cloned()).map(|w| (i, w)))
+            .collect();
+        let detail = self.v_filter.get(self.f.rsel)
+            .and_then(|&p| s.weapons.get(p).cloned())
+            .and_then(|w| s.metrics.get(&w.idx).cloned().map(|m| (w, m)));
+        let lists = self.f.lists_cache.as_ref()
+            .filter(|(g, _)| *g == self.snap_gen)
+            .map(|(_, lists)| lists.clone())
+            .unwrap_or_default();
+        FilterFrame { rows, detail, count: s.metrics.len(), metrics_done: Some(s.metrics_done), lists }
+    }
+
     pub(super) fn draw_filter(&mut self, d: &mut Draw) {
         self.f.ensure();
         let l = self.lang().min(1);
         let codex = std::mem::take(&mut self.codex);
-        let snap = self.snap.clone();
-        self.draw_filter_left(d, snap.as_ref(), l, &codex);
-        self.draw_filter_result(d, snap.as_ref(), l);
-        self.draw_filter_detail(d, snap.as_ref(), l);
+        let frame = self.filter_frame();
+        self.draw_filter_left(d, &frame, l, &codex);
+        self.draw_filter_result(d, &frame, l);
+        self.draw_filter_detail(d, &frame.detail, l);
         self.draw_filter_actions(d, l);
         self.draw_filter_sort_menu(d, l, &codex);
         self.draw_filter_confirm(d, l);
@@ -1157,7 +1188,7 @@ impl Workshop {
         d.text_mid(x + (w - lw) / 2.0, y + h / 2.0, 20.0, if on { TEXT } else { DIM }, 1.0, label);
     }
 
-    fn draw_filter_left(&mut self, d: &mut Draw, s: Option<&Snap>, l: usize, codex: &Codex) {
+    fn draw_filter_left(&mut self, d: &mut Draw, frame: &FilterFrame, l: usize, codex: &Codex) {
         let (x, y, w) = (70.0, 150.0, 360.0);
         d.sprite("MENU_BaseMain_02", x - 20.0, y - 10.0, w + 60.0, 820.0, 0.55);
         let (bw, bh) = (w - 24.0, 52.0);
@@ -1176,9 +1207,9 @@ impl Workshop {
         );
         let half = (bw - 8.0) / 2.0;
         let calc = if !self.f.metrics_confirmed { self.t("开始筛选", "Start filtering") }
-            else if s.is_some_and(|s| !s.metrics_done) { self.t("计算中……", "Calculating…") }
+            else if frame.metrics_done == Some(false) { self.t("计算中……", "Calculating…") }
             else { self.t("已计算", "Calculated") };
-        let calc_on = !self.f.metrics_confirmed || !s.is_some_and(|s| s.metrics_done);
+        let calc_on = !self.f.metrics_confirmed || frame.metrics_done != Some(true);
         self.styled_btn(d, bx, by, half, bh, calc, calc_on, tf5);
         self.hit(bx, by, half, bh, Hit::FCalc);
         let save = self.t("保存筛选", "Save filter");
@@ -1214,7 +1245,7 @@ impl Workshop {
         d.sprite("MENU_Line_01", x, ly - 8.0, w, 3.0, 0.8);
         self.hit(x, ly, w, F_ROWS * F_VIS as f32, Hit::Area(Scroll::FCond));
         let top = self.f.ctop.min(F_CONDS.saturating_sub(F_VIS));
-        let n = s.map_or(0, |s| s.metrics.len());
+        let n = frame.count;
         for i in top..(top + F_VIS).min(F_CONDS) {
             let c = self.f.conds[i].clone();
             let ry = ly + (i - top) as f32 * F_ROWS;
@@ -1225,7 +1256,7 @@ impl Workshop {
             d.text_mid(x + 12.0, ry + 16.0, 17.0, col, 1.0, if c.on { "■" } else { "□" });
             self.hit(x, ry, 24.0, F_ROWS, Hit::FEnable(i));
             d.text_clip(x + 26.0, ry + 6.0, w - 38.0, 17.0, col, 1.0, &c.kind.label(l, codex));
-            let choices = self.f.choices(i, s, l, codex, self.snap_gen);
+            let choices = self.f.choices_from(i, &frame.lists, l);
             let val = if c.kind.numeric() {
                 let mark = if c.ge { "≥" } else { "≤" };
                 if c.kind == Kind::Overlimit {
@@ -1265,7 +1296,7 @@ impl Workshop {
         d.text_clip(x, ty + 36.0, w, 15.0, DIM, 1.0, self.t("Enter确认,WASD切换按钮,↑↓切换筛选条目,←→切换筛选项目", "Enter confirm, WASD: buttons, ↑↓: rows, ←→: values"));
     }
 
-    fn draw_filter_result(&mut self, d: &mut Draw, s: Option<&Snap>, l: usize) {
+    fn draw_filter_result(&mut self, d: &mut Draw, frame: &FilterFrame, l: usize) {
         let (x, y, w) = (455.0, 150.0, 520.0);
         d.sprite("MENU_BaseMain_02", x - 20.0, y - 10.0, w + 60.0, 820.0, 0.55);
         d.text(x, y + 6.0, 26.0, GOLD, 1.0, self.t("筛选结果", "Results"));
@@ -1276,12 +1307,16 @@ impl Workshop {
         self.hit(x, ly, w, rh * vis as f32, Hit::Area(Scroll::FResult));
         if n == 0 {
             let msg = if !self.f.metrics_confirmed { self.t("按「开始筛选」计算全部武器数值", "Press Start filtering to calculate all weapons") }
-                else if s.is_some_and(|s| !s.metrics_done) { self.t("正在计算武器数值……", "Calculating weapon values…") }
+                else if frame.metrics_done == Some(false) { self.t("正在计算武器数值……", "Calculating weapon values…") }
                 else { self.t("没有符合条件的武器", "No armament matches") };
             d.wrapped(x + 20.0, ly + 20.0, w - 40.0, 22.0, DIM, 1.0, msg);
         }
-        for i in top..(top + vis).min(n) {
-            let Some(wp) = s.and_then(|s| self.v_filter.get(i).and_then(|&p| s.weapons.get(p))) else { continue };
+        for &(i, ref wp) in &frame.rows {
+            if !(top..(top + vis)).contains(&i) {
+                // 窗口余量里的行只预载图：滚进来就已经有了
+                d.preload(wp.icon);
+                continue;
+            }
             let ry = ly + (i - top) as f32 * rh;
             if i == self.f.rsel {
                 d.sprite("MENU_FL_Cursor_Wide", x - 8.0, ry + 2.0, w + 16.0, rh - 4.0, if self.f.focus == Focus::Result { 1.0 } else { 0.45 });
@@ -1295,38 +1330,23 @@ impl Workshop {
             }
             self.hit(x, ry, w, rh, Hit::FResult(i));
         }
-        for i in window(top, vis, n, LIST_MARGIN).filter(|&i| i < top || i >= top + vis) {
-            if let Some(wp) = s.and_then(|s| self.v_filter.get(i).and_then(|&p| s.weapons.get(p))) { d.preload(wp.icon); }
-        }
         self.bar(d, Scroll::FResult, x + w + 8.0, ly, rh * vis as f32, top, vis, n);
     }
 
-    fn draw_filter_detail(&mut self, d: &mut Draw, s: Option<&Snap>, _l: usize) {
+    fn draw_filter_detail(&mut self, d: &mut Draw, detail: &Option<(Wpn, Metrics)>, _l: usize) {
         let (x, y, w) = (1010.0, 150.0, 510.0);
-        let Some(s) = s else { d.sprite("MENU_FL_MenuBase", x - 16.0, y - 8.0, w + 32.0, 830.0, 0.9); return };
-        let Some(&pos) = self.v_filter.get(self.f.rsel) else { d.sprite("MENU_FL_MenuBase", x - 16.0, y - 8.0, w + 32.0, 830.0, 0.9); return };
-        let Some(wp) = s.weapons.get(pos).cloned() else { return };
+        let Some((wp, m)) = detail else { d.sprite("MENU_FL_MenuBase", x - 16.0, y - 8.0, w + 32.0, 830.0, 0.9); return };
         let mut shown = wp.clone();
-        if let Some(m) = s.metrics.get(&wp.idx) {
-            shown.spell = if self.f.preview { m.p_spell } else { m.spell };
-            if self.f.preview {
-                shown.level = m.level_at(true, 5);
-                shown.atk = std::array::from_fn(|e| (m.p_base[e] as i32, m.p_bonus[e] as i32));
-                shown.crit = m.p_crit;
-                shown.guard = m.p_guard;
-                shown.boost = m.p_boost;
-                shown.weight = m.p_weight;
-            }
+        shown.spell = if self.f.preview { m.p_spell } else { m.spell };
+        if self.f.preview {
+            shown.level = m.level_at(true, 5);
+            shown.atk = std::array::from_fn(|e| (m.p_base[e] as i32, m.p_bonus[e] as i32));
+            shown.crit = m.p_crit;
+            shown.guard = m.p_guard;
+            shown.boost = m.p_boost;
+            shown.weight = m.p_weight;
         }
-        let cap = s.metrics.get(&wp.idx)
-            .map(|m| std::array::from_fn(|i| m.cap_at(i, self.f.preview)))
-            .or_else(|| {
-                if wp.ocap.iter().any(Option::is_some) {
-                    Some(std::array::from_fn(|i| wp.ocap[i].map_or(0.0, |c| c[3])))
-                } else {
-                    None
-                }
-            });
+        let cap = Some(std::array::from_fn(|i| m.cap_at(i, self.f.preview)));
         self.draw_wdetail_at(d, &shown, x, w, self.f.preview, cap);
     }
 
@@ -2277,6 +2297,37 @@ mod tests {
         let before = w.f.conds[rar].ge;
         w.handle_filter(Act { back: true, ..Act::default() });
         assert_eq!(w.f.conds[rar].ge, before, "选项类 BACK 不响应");
+    }
+
+    /// 绘制帧只抽可见窗口 ± 余量的行 + 详情行，不再整包克隆（审查报告 F2 满额评估）
+    #[test]
+    fn filter_frame_extracts_the_visible_window_only() {
+        let mut w = Workshop::default();
+        let mut t = String::from("lang\t0\n");
+        for k in 1..=30u32 {
+            t += &line(k, 3, 100.0, 100.0, 5.0);
+        }
+        t += "mdone\n";
+        w.set_snap(Snap::parse(&t));
+        w.page = 6;
+        w.f.ensure();
+        w.refresh_views();
+        assert_eq!(w.v_filter.len(), 30);
+        w.f.top = 12; // 窗口 = 12..21，加余量 = 6..27
+        w.f.rsel = 0; // 选中行在窗口外：详情仍要单独抽到
+        w.refresh_views();
+        let frame = w.filter_frame();
+        assert_eq!(frame.count, 30);
+        assert_eq!(frame.metrics_done, Some(true));
+        let rows: Vec<usize> = frame.rows.iter().map(|&(i, _)| i).collect();
+        assert_eq!(rows, (6..27).collect::<Vec<_>>(), "抽取范围 = 可见窗口 ± 余量");
+        assert!(!rows.contains(&0), "窗口外的普通行不抽");
+        let Some((wp, m)) = &frame.detail else { panic!("rsel=0 的详情要单独抽到") };
+        assert_eq!(wp.idx, 30, "默认获取时间倒序：列表第一行 = 最新加的武器 idx 30");
+        assert_eq!(m.level, 0, "详情数值随行一起抽");
+        // 没有快照时给默认帧
+        let empty = Workshop::default().filter_frame();
+        assert!(empty.rows.is_empty() && empty.detail.is_none() && empty.metrics_done.is_none());
     }
 
     /// 十字键左右在结果区 / 动作区彻底无作用（用户按键表：仅用于筛选项目调整）
