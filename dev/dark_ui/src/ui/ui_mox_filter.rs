@@ -70,6 +70,30 @@ fn school_values(m: &Metrics, l: usize) -> Vec<String> {
         .collect()
 }
 
+/// 一次快照共用的三份去重列表：具体类型 / 武器词条 / 流派。
+/// 原来排序比较器里每比一次、逐武器匹配里每把都现算一份，878 件武器时是平方级开销（审查报告 F2）。
+#[derive(Clone, Default)]
+struct DedupLists {
+    types: Vec<u16>,
+    specs: Vec<String>,
+    schools: Vec<String>,
+}
+
+impl DedupLists {
+    fn build(s: &Snap, l: usize) -> Self {
+        let mut types: Vec<u16> = s.weapons.iter().map(|x| x.wtype).collect();
+        types.sort_unstable();
+        types.dedup();
+        let mut specs: Vec<String> = s.weapons.iter().filter(|x| !x.spec.is_empty()).map(|x| x.spec.clone()).collect();
+        specs.sort();
+        specs.dedup();
+        let mut schools: Vec<String> = s.metrics.values().flat_map(|m| school_values(m, l)).collect();
+        schools.sort();
+        schools.dedup();
+        Self { types, specs, schools }
+    }
+}
+
 fn cat_of(t: u16) -> usize {
     match t { 50..=61 => 2, 65 | 67 | 69 | 90 => 3, _ => 1 }
 }
@@ -456,6 +480,8 @@ pub(crate) struct FilterState {
     pub(super) metrics_confirmed: bool,
     /// 已写过快照汇总日志的代数，避免同一快照在 refresh 时重复写。
     diag_snap_gen: u64,
+    /// 去重列表缓存（具体类型 / 武器词条 / 流派），按快照代数存：选项绘制每帧要用，现算是每帧 878 件的重复劳动
+    lists_cache: Option<(u64, DedupLists)>,
 }
 
 impl FilterState {
@@ -527,9 +553,9 @@ impl FilterState {
     }
 
     /// 选项类条件的最后一个序号（0 = 不限）
-    pub(super) fn max_idx(&self, i: usize, s: Option<&Snap>, l: usize, codex: &Codex) -> usize {
+    pub(super) fn max_idx(&self, i: usize, s: Option<&Snap>, l: usize, codex: &Codex, snap_gen: u64) -> usize {
         if self.conds.get(i).is_none() { return 0; }
-        self.choices(i, s, l, codex).len().saturating_sub(1)
+        self.choices(i, s, l, codex, snap_gen).len().saturating_sub(1)
     }
 
     pub(super) fn step_clamped(&mut self, i: usize, bound: usize, d: i32, max_idx: usize) {
@@ -597,24 +623,34 @@ impl FilterState {
         crate::dlog(&format!("filter sort item={} asc={}", self.sort, self.asc));
     }
 
-    fn choices(&self, i: usize, s: Option<&Snap>, l: usize, _codex: &Codex) -> Vec<String> {
+    /// 去重列表走缓存（按快照代数）；缓存没赶上（数值没算完的那段 apply 没跑）就现算一份，不写回
+    fn dedup_lists(&self, snap_gen: u64, s: &Snap, l: usize) -> DedupLists {
+        if let Some((g, lists)) = &self.lists_cache {
+            if *g == snap_gen {
+                return lists.clone();
+            }
+        }
+        DedupLists::build(s, l)
+    }
+
+    fn choices(&self, i: usize, s: Option<&Snap>, l: usize, _codex: &Codex, snap_gen: u64) -> Vec<String> {
         let Some(c) = self.conds.get(i) else { return Vec::new() };
         match c.kind {
             Kind::Rarity => std::iter::once(any_name(l)).chain(RAR_NAME[l].iter().map(|x| x.to_string())).collect(),
             Kind::Wcat => std::iter::once(any_name(l)).chain(CAT_NAMES[l].iter().map(|x| x.to_string())).collect(),
             Kind::Wtype => {
-                let mut v: Vec<u16> = s.map(|s| s.weapons.iter().map(|w| w.wtype).collect()).unwrap_or_default();
-                v.sort_unstable(); v.dedup();
-                std::iter::once(any_name(l)).chain(v.into_iter().map(|t| wtype_name(t, l).to_string())).collect()
+                let Some(s) = s else { return vec![any_name(l)] };
+                let lists = self.dedup_lists(snap_gen, s, l);
+                std::iter::once(any_name(l)).chain(lists.types.iter().map(|t| wtype_name(*t, l).to_string())).collect()
             }
             Kind::Assault => vec![any_name(l), if l == 0 { "是".into() } else { "Yes".into() }, if l == 0 { "否".into() } else { "No".into() }],
             Kind::Spec => {
-                let mut v: Vec<String> = s.map(|s| s.weapons.iter().filter(|w| !w.spec.is_empty()).map(|w| w.spec.clone()).collect()).unwrap_or_default();
-                v.sort(); v.dedup(); v
+                let Some(s) = s else { return Vec::new() };
+                self.dedup_lists(snap_gen, s, l).specs
             }
             Kind::School => {
-                let mut v: Vec<String> = s.map(|s| s.metrics.values().flat_map(|m| school_values(m, l)).collect()).unwrap_or_default();
-                v.sort(); v.dedup(); v
+                let Some(s) = s else { return Vec::new() };
+                self.dedup_lists(snap_gen, s, l).schools
             }
             Kind::Status => STATUS_NAMES[l].iter().map(|x| x.to_string()).collect(),
             Kind::Locked | Kind::Discard => vec![
@@ -645,21 +681,17 @@ impl FilterState {
         }
     }
 
-    fn matches(&self, c: &Cond, s: &Snap, w: &Wpn, m: &Metrics, preview: bool, l: usize, _codex: &Codex) -> bool {
+    fn matches(&self, c: &Cond, _s: &Snap, w: &Wpn, m: &Metrics, preview: bool, l: usize, _codex: &Codex, lists: &DedupLists) -> bool {
         if c.kind.shield_only() && cat_of(w.wtype) != 3 { return false; }
         let cmp = |v: f32, n: f32| if c.ge { v >= n } else { v <= n };
         if c.kind.category() {
             return match c.kind {
                 Kind::Spec => {
-                    let mut v: Vec<String> = s.weapons.iter().filter(|x| !x.spec.is_empty()).map(|x| x.spec.clone()).collect();
-                    v.sort(); v.dedup();
-                    v.get(c.idx.min(v.len().saturating_sub(1))).is_some_and(|k| w.spec == *k)
+                    lists.specs.get(c.idx.min(lists.specs.len().saturating_sub(1))).is_some_and(|k| w.spec == *k)
                 }
                 Kind::School => {
                     let vals = school_values(m, l);
-                    let mut v: Vec<String> = s.metrics.values().flat_map(|m| school_values(m, l)).collect();
-                    v.sort(); v.dedup();
-                    v.get(c.idx.min(v.len().saturating_sub(1))).is_some_and(|k| vals.contains(k))
+                    lists.schools.get(c.idx.min(lists.schools.len().saturating_sub(1))).is_some_and(|k| vals.contains(k))
                 }
                 Kind::Status => {
                     let i = c.idx.min(STATUS_NAMES[l].len().saturating_sub(1));
@@ -673,9 +705,7 @@ impl FilterState {
             Kind::Wcat => c.idx <= 1 || cat_of(w.wtype) + 1 == c.idx,
             Kind::Wtype => {
                 if c.idx == 0 { true } else {
-                    let mut types: Vec<u16> = s.weapons.iter().map(|x| x.wtype).collect();
-                    types.sort_unstable(); types.dedup();
-                    types.get(c.idx - 1).is_some_and(|&t| t == w.wtype)
+                    lists.types.get(c.idx - 1).is_some_and(|&t| t == w.wtype)
                 }
             }
             Kind::Assault => c.idx == 0 || if m.assault { c.idx == 1 } else { c.idx == 2 },
@@ -701,8 +731,8 @@ impl FilterState {
         }
     }
 
-    /// 独立排序菜单的主值；数值类沿用 value_of，id / 文本类按筛选选项的编号。
-    fn sort_value(&self, sort: usize, s: &Snap, w: &Wpn, m: &Metrics, preview: bool, l: usize, _codex: &Codex) -> f32 {
+    /// 独立排序菜单的主值；数值类沿用 value_of，id / 文本类按筛选选项的编号。去重列表由调用方给（一次排序共用一份）
+    fn sort_value(&self, sort: usize, _s: &Snap, w: &Wpn, m: &Metrics, preview: bool, l: usize, _codex: &Codex, lists: &DedupLists) -> f32 {
         match sort {
             0 => w.sort as f32,
             9 => {
@@ -713,23 +743,17 @@ impl FilterState {
                 Some(Kind::Rarity) => w.rar as f32 + 1.0,
                 Some(Kind::Wcat) => (cat_of(w.wtype) + 1) as f32,
                 Some(Kind::Wtype) => {
-                    let mut types: Vec<u16> = s.weapons.iter().map(|x| x.wtype).collect();
-                    types.sort_unstable(); types.dedup();
-                    types.iter().position(|&t| t == w.wtype).map_or(0.0, |p| (p + 1) as f32)
+                    lists.types.iter().position(|&t| t == w.wtype).map_or(0.0, |p| (p + 1) as f32)
                 }
                 Some(Kind::Spec) => {
-                    let mut specs: Vec<String> = s.weapons.iter().filter(|x| !x.spec.is_empty()).map(|x| x.spec.clone()).collect();
-                    specs.sort(); specs.dedup();
-                    specs.iter().position(|x| *x == w.spec).map_or(0.0, |p| p as f32)
+                    lists.specs.iter().position(|x| *x == w.spec).map_or(0.0, |p| p as f32)
                 }
                 Some(Kind::Assault) => if m.assault { 1.0 } else { 2.0 },
                 Some(Kind::Locked) => if w.locked { 1.0 } else { 2.0 },
                 Some(Kind::Discard) => if w.discard { 1.0 } else { 2.0 },
                 Some(Kind::School) => {
                     let vals = school_values(m, l);
-                    let mut v: Vec<String> = s.metrics.values().flat_map(|m| school_values(m, l)).collect();
-                    v.sort(); v.dedup();
-                    vals.first().and_then(|x| v.iter().position(|y| y == x)).map_or(0.0, |p| p as f32)
+                    vals.first().and_then(|x| lists.schools.iter().position(|y| y == x)).map_or(0.0, |p| p as f32)
                 }
                 Some(Kind::Status) => m.status_first as f32,
                 Some(kind) => {
@@ -741,10 +765,14 @@ impl FilterState {
         }
     }
 
-    /// snap_gen 只用于诊断日志去重，不参与筛选计算。
+    /// snap_gen 用于诊断日志去重和去重列表缓存，不参与筛选计算。
     pub(super) fn apply(&mut self, snap: Option<&Snap>, snap_gen: u64, out: &mut Vec<usize>) {
         out.clear();
         let Some(s) = snap else { return };
+        let l = s.lang.min(1);
+        // 快照换代就重一份去重列表（选项 / 匹配 / 排序共用）；数值没算完也先存，选项行照样有内容
+        let lists = DedupLists::build(s, l);
+        self.lists_cache = Some((snap_gen, lists.clone()));
         if !s.metrics_done { return; }
         // 诊断日志：每个新快照只写一条异常统计汇总，避免 refresh 刷屏。
         if snap_gen != self.diag_snap_gen {
@@ -754,13 +782,12 @@ impl FilterState {
             crate::dlog(&format!("filter snap mst={} status_nonzero={} first_nonzero={}", s.mst_rows, status_nonzero, first_nonzero));
         }
         self.ensure();
-        let l = s.lang.min(1);
         let codex = Codex::default();
         for (i, w) in s.weapons.iter().enumerate() {
             let Some(m) = s.metrics.get(&w.idx) else { continue };
             let mut hits: Vec<bool> = Vec::new();
             for c in &self.conds {
-                if c.on { hits.push(self.matches(c, s, w, m, self.preview, l, &codex)); }
+                if c.on { hits.push(self.matches(c, s, w, m, self.preview, l, &codex, &lists)); }
             }
             let ok = if hits.is_empty() { true } else if self.and { hits.iter().all(|x| *x) } else { hits.iter().any(|x| *x) };
             if ok { out.push(i); }
@@ -776,17 +803,23 @@ impl FilterState {
             ));
         }
         let k = self.key();
-        let key = |i: usize| -> f32 {
-            let (Some(w), Some(m)) = (s.weapons.get(i), s.metrics.get(&s.weapons[i].idx)) else { return 0.0 };
-            self.sort_value(k.sort, s, w, m, k.preview, l, &codex)
-        };
-        out.sort_by(|&a, &b| {
-            let ord = key(a).total_cmp(&key(b));
+        // 每件武器的主值只算一次，比较器读预存值（原来每比一次现算两个 key，878 件时是平方级开销）
+        let keys: Vec<f32> = out.iter().map(|&i| {
+            match s.weapons.get(i).and_then(|w| s.metrics.get(&w.idx).map(|m| (w, m))) {
+                Some((w, m)) => self.sort_value(k.sort, s, w, m, k.preview, l, &codex, &lists),
+                None => 0.0,
+            }
+        }).collect();
+        let mut order: Vec<usize> = (0..out.len()).collect();
+        order.sort_by(|&ia, &ib| {
+            let ord = keys[ia].total_cmp(&keys[ib]);
             let ord = if k.asc { ord } else { ord.reverse() };
-            let ta = s.weapons.get(a).map_or(0, |w| w.sort);
-            let tb = s.weapons.get(b).map_or(0, |w| w.sort);
+            let ta = s.weapons.get(out[ia]).map_or(0, |w| w.sort);
+            let tb = s.weapons.get(out[ib]).map_or(0, |w| w.sort);
             ord.then(tb.cmp(&ta)) // 主值并列时按获取时间倒序兜底：w.sort 大在前
         });
+        let sorted: Vec<usize> = order.iter().map(|&i| out[i]).collect();
+        *out = sorted;
     }
 }
 
@@ -889,7 +922,7 @@ impl Workshop {
                 if a.nav_left { self.f.focus = Focus::Tool; self.f.tool = 0; }
                 if a.nav_right { self.f.focus = Focus::Result; }
                 let l = self.lang().min(1);
-                let max_idx = self.f.max_idx(csel, self.snap.as_ref(), l, &self.codex);
+                let max_idx = self.f.max_idx(csel, self.snap.as_ref(), l, &self.codex, self.snap_gen);
                 if a.left { self.f.bound = 0; self.f.step_clamped(self.f.csel, 0, -1, max_idx); }
                 if a.right { self.f.bound = 0; self.f.step_clamped(self.f.csel, 0, 1, max_idx); }
                 if a.lb { self.f.bound = 1; self.f.step_clamped(self.f.csel, 1, -1, max_idx); }
@@ -899,7 +932,7 @@ impl Workshop {
                     let kind = self.f.conds.get(self.f.csel).map(|c| c.kind);
                     if let Some(kind) = kind {
                         if kind == Kind::Spec {
-                            let choices = self.f.choices(self.f.csel, self.snap.as_ref(), self.lang().min(1), &self.codex);
+                            let choices = self.f.choices(self.f.csel, self.snap.as_ref(), self.lang().min(1), &self.codex, self.snap_gen);
                             let idx = self.f.conds.get(self.f.csel).map_or(0, |c| c.idx).min(choices.len().saturating_sub(1));
                             if let Some(key) = choices.get(idx).cloned() {
                                 self.f.toggle_set(self.f.csel, key);
@@ -954,7 +987,7 @@ impl Workshop {
     /// 鼠标点击 +/− 时的统一入口：选项类条件限制在有效数量内
     pub(super) fn filter_step(&mut self, i: usize, bound: usize, d: i32) {
         let l = self.lang().min(1);
-        let max_idx = self.f.max_idx(i.min(F_CONDS - 1), self.snap.as_ref(), l, &self.codex);
+        let max_idx = self.f.max_idx(i.min(F_CONDS - 1), self.snap.as_ref(), l, &self.codex, self.snap_gen);
         self.f.csel = i.min(F_CONDS - 1);
         self.f.bound = bound;
         self.f.step_clamped(i, bound, d, max_idx);
@@ -1223,7 +1256,7 @@ impl Workshop {
             d.text_mid(x + 12.0, ry + 16.0, 17.0, col, 1.0, if c.on { "■" } else { "□" });
             self.hit(x, ry, 24.0, F_ROWS, Hit::FEnable(i));
             d.text_clip(x + 26.0, ry + 6.0, w - 38.0, 17.0, col, 1.0, &c.kind.label(l, codex));
-            let choices = self.f.choices(i, s, l, codex);
+            let choices = self.f.choices(i, s, l, codex, self.snap_gen);
             let val = if c.kind.numeric() {
                 let mark = if c.ge { "≥" } else { "≤" };
                 if matches!(c.kind, Kind::PhysB | Kind::MagicB | Kind::FireB | Kind::ThunderB | Kind::HolyB) {
@@ -1610,9 +1643,10 @@ mod tests {
         let codex = Codex::default();
         for sort in 0..SORT_N {
             let s = build();
+            let lists = DedupLists::build(&s, 0);
             let vals: Vec<f32> = s.weapons.iter().map(|w| {
                 let m = s.metrics.get(&w.idx).expect("每把武器都有数值");
-                f.sort_value(sort, &s, w, m, false, 0, &codex)
+                f.sort_value(sort, &s, w, m, false, 0, &codex, &lists)
             }).collect();
             if sort == 0 {
                 assert_eq!(vals, vec![1.0, 3.0, 2.0], "获取时间按 w.sort 取值");
@@ -1635,6 +1669,59 @@ mod tests {
             let asc = if sort == 0 { vec![0, 2, 1] } else { vec![1, 0, 2] };
             assert_eq!(w.v_filter, asc, "排序 {sort} 正序方向 / 并列兜底");
         }
+    }
+
+    /// 878 件级别的快照下排序仍正确（审查报告 F2：原来比较器里现算去重列表，量大时是平方级开销；
+    /// 改成一次算好每件武器的主值再排，这里只断言结果正确性，不对耗时断言避免不稳定）
+    #[test]
+    fn sort_stays_correct_on_a_large_inventory() {
+        let n = 500u32;
+        let mut t = String::from("lang\t0\n");
+        for k in 1..=n {
+            let r = k % 3; // 三种具体类型轮着来
+            let high = k % 2 == 0;
+            let val = if high { 20.0 } else { 10.0 };
+            let nums = format!("{val:.1},{val:.1},{val:.1},{val:.1},{val:.1}");
+            t += &format!(
+                "w\t{k}\t2\t0\t0\t{r}\t0\t{k}\t-\t0\t{k}\n\
+                 m\t{k}\t{k}\t10\t{nums}\t{nums}\t100\t{nums}\t10\t{val:.1}\t{nums}\t\
+                 {nums}\t{nums}\t100\t{nums}\t10\t{val:.1}\t{nums}\t0\t0\t\n"
+            );
+        }
+        t += "mdone\n";
+        let s = Snap::parse(&t);
+        let mut w = Workshop::default();
+        w.set_snap(s);
+        w.page = 6;
+        w.f.ensure();
+        assert_eq!(w.snap.as_ref().map(|s| s.weapons.len()), Some(n as usize));
+
+        // 具体类型排序（正序）：类型升序换组，组内主值并列按获取时间倒序兜底
+        w.f.pick_sort(4);
+        w.f.asc = true;
+        w.refresh_views();
+        assert_eq!(w.v_filter.len(), n as usize);
+        let mut prev_type: Option<u16> = None;
+        let mut prev_sort = u32::MAX;
+        for &i in &w.v_filter {
+            let wp = &w.snap.as_ref().unwrap().weapons[i];
+            if prev_type == Some(wp.wtype) {
+                assert!(wp.sort < prev_sort, "同类型内按获取时间倒序：{} 排在了 {} 后面", wp.sort, prev_sort);
+            } else {
+                assert!(prev_type.map_or(true, |t| wp.wtype > t), "类型应按升序换组：{:?} → {}", prev_type, wp.wtype);
+            }
+            prev_type = Some(wp.wtype);
+            prev_sort = wp.sort;
+        }
+        let types_seen: Vec<u16> = w.v_filter.iter().map(|&i| w.snap.as_ref().unwrap().weapons[i].wtype).collect();
+        let mut changes = 1;
+        for pair in types_seen.windows(2) {
+            if pair[0] != pair[1] {
+                changes += 1;
+                assert!(pair[1] > pair[0], "类型应按升序换组：{} → {}", pair[0], pair[1]);
+            }
+        }
+        assert_eq!(changes, 3, "三种类型各成一组且连续（{} 次换组）", changes - 1);
     }
 
     #[test]
@@ -1769,9 +1856,9 @@ mod tests {
         w.page = 6;
         w.f.ensure();
         let c = std::mem::take(&mut w.codex);
-        assert_eq!(w.f.choices(Kind::Spec as usize, w.snap.as_ref(), 0, &c), vec!["dr_test"]);
-        assert_eq!(w.f.choices(Kind::School as usize, w.snap.as_ref(), 0, &c), vec!["火焰"]);
-        assert_eq!(w.f.choices(Kind::Status as usize, w.snap.as_ref(), 0, &c).len(), 7);
+        assert_eq!(w.f.choices(Kind::Spec as usize, w.snap.as_ref(), 0, &c, w.snap_gen), vec!["dr_test"]);
+        assert_eq!(w.f.choices(Kind::School as usize, w.snap.as_ref(), 0, &c, w.snap_gen), vec!["火焰"]);
+        assert_eq!(w.f.choices(Kind::Status as usize, w.snap.as_ref(), 0, &c, w.snap_gen).len(), 7);
         w.codex = c;
     }
 
@@ -1858,7 +1945,7 @@ mod tests {
         w.page = 6;
         w.f.ensure();
         let c = std::mem::take(&mut w.codex);
-        assert_eq!(w.f.choices(Kind::School as usize, w.snap.as_ref(), 0, &c), vec!["火焰"]);
+        assert_eq!(w.f.choices(Kind::School as usize, w.snap.as_ref(), 0, &c, w.snap_gen), vec!["火焰"]);
         w.codex = c;
 
         let mut t = String::from("lang\t1\nw\t1\t3\t0\t0\t1\t0\t5\t-\t0\t1\n");
@@ -1869,7 +1956,7 @@ mod tests {
         w.page = 6;
         w.f.ensure();
         let c = std::mem::take(&mut w.codex);
-        assert_eq!(w.f.choices(Kind::School as usize, w.snap.as_ref(), 1, &c), vec!["SchoolA"]);
+        assert_eq!(w.f.choices(Kind::School as usize, w.snap.as_ref(), 1, &c, w.snap_gen), vec!["SchoolA"]);
         w.codex = c;
     }
 
@@ -1934,9 +2021,9 @@ mod tests {
         w.f.ensure();
         let l = w.lang().min(1);
         let c = std::mem::take(&mut w.codex);
-        let rar = w.f.choices(Kind::Rarity as usize, Some(&w.snap.clone().unwrap()), l, &c);
-        let typ = w.f.choices(Kind::Wtype as usize, Some(&w.snap.clone().unwrap()), l, &c);
-        let atk = w.f.choices(Kind::Assault as usize, Some(&w.snap.clone().unwrap()), l, &c);
+        let rar = w.f.choices(Kind::Rarity as usize, Some(&w.snap.clone().unwrap()), l, &c, w.snap_gen);
+        let typ = w.f.choices(Kind::Wtype as usize, Some(&w.snap.clone().unwrap()), l, &c, w.snap_gen);
+        let atk = w.f.choices(Kind::Assault as usize, Some(&w.snap.clone().unwrap()), l, &c, w.snap_gen);
         assert_eq!(rar[0], any_name(l));
         assert_eq!(typ[0], any_name(l));
         assert_eq!(atk[0], any_name(l));
