@@ -89,8 +89,10 @@ RESCALE = {'increase_posture_damage_by_pct': ('saAttackPowerRate', 0.5)}
 ATK_RATES = ('physicsAttackRate', 'magicAttackRate', 'fireAttackRate', 'thunderAttackRate', 'darkAttackRate')
 # 满蓄力（蓄力魔法 / 祷告 / 战技）4 / 6 / 9 / 13 → 6 / 9 / 14 / 20（用户 2026-11-13「满蓄力数值提升到20%」，其他档同比例取整）
 # 延迟魔法（魔法、祷告的有效时间）5 / 8 / 11 / 15 → 33 / 53 / 73 / 100（用户 2026-11-20「魔法持续时间延长那个词条传说改为+100% 其他缩放」，都 ×100/15 取整）
+# 连续攻击的最后一记 30 / 43 / 60 / 80 → 11 / 16 / 23 / 30（用户 2026-11-29「连击最后一击的伤害增加改为均值为30%」「我说传说以30%为均值 其他缩放」，都 ×30/80 取整）
 RESET = {'increase_dealt_damage_when_at_full_hp_by_pct': (ATK_RATES, {'Common': 7, 'Rare': 10, 'Epic': 15, 'Legendary': 20}),
          'increase_damage_of_fully_charged_skills_or_spell': (ATK_RATES, {'Common': 6, 'Rare': 9, 'Epic': 14, 'Legendary': 20}),
+         'increase_damage_of_final_hit_in_attack_chain_by': (ATK_RATES, {'Common': 11, 'Rare': 16, 'Epic': 23, 'Legendary': 30}),
          'increase_spells_duration_by_pct': (('extendLifeRate',), {'Common': 33, 'Rare': 53, 'Epic': 73, 'Legendary': 100})}
 # 直接定数值的（字段本身就是这个数，不是倍率）：词条 → (字段, {稀有度: 数值})。咏唱加速：用户 2026-11-06「虚拟灵巧那个词条传说改为+99」「其他稀有度缩放一下」（字段 s8，以前 20 / 28 / 38 / 50，都 ×99/50）
 RESET_VAL = {'adds_virtual_dex_toward_speed_casting': ('dexterityCancelSystemOnlyAddDexterity', {'Common': 40, 'Rare': 55, 'Epic': 75, 'Legendary': 99})}

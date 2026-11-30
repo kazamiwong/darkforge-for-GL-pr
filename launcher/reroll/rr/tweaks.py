@@ -210,6 +210,15 @@ def skill_flat_damage(ctx):
 ELEM_CORR = ('atkPhysCorrection', 'atkMagCorrection', 'atkFireCorrection', 'atkThunCorrection', 'atkDarkCorrection')
 ELEM_BASE = ('attackBasePhysics', 'attackBaseMagic', 'attackBaseFire', 'attackBaseThunder', 'attackBaseDark')
 ELEM_LAYERS = ((1, '普通攻击'), (3, '专属战技'))
+# 判定行本来就在公共层（行为 5 / 6 / 7 亿段、变体 0）的专属战技：上面按原武器的变体找不到，单独列（战技 → (原武器, 行为)）。
+# 开发时扫了全部专属战技（c0000 动作包里的判定 → 在原武器上落到公共层、别的动作不用这个判定、攻击行只吃一部分元素），只有月与火的架式
+# （蕾拉娜的对剑：月光那几下只吃魔力、火那几下只吃火，抽成纯火 / 纯物理就有一半打不出面板伤害）。
+# 用户 2026-11-29「月与火的架势这个战技也要和之前一样能吃到所有面板」
+SHARED_SKILL_BEHAVIORS = {
+    5170: (67520000, tuple(range(700000150, 700000165)) + tuple(range(700000170, 700000174)) +
+           (700000175, 700000176, 700000177, 700000180, 700000181, 700000182)),
+}
+SHARED_SKILL_LAYER = '专属战技（公共层）'
 
 
 def split_element_moves(ctx):
@@ -286,9 +295,35 @@ def split_element_moves(ctx):
         for k, zh in ELEM_LAYERS:
             if n[k]:
                 done[zh].append('%d（%d 行）' % (wid, n[k]))
+    # 公共层的专属战技：同样按原武器的原版面板；这些攻击行还有别的行为在用的不动
+    for sid, (wid, bhs) in sorted(SHARED_SKILL_BEHAVIORS.items()):
+        row = W.rows.get(wid)
+        if row is None or get(wl, row, 'wepType') in skip:
+            continue
+        base = tuple(get(wl, row, f) for f in ELEM_BASE)
+        tot = sum(base)
+        mine = {b for b in bhs if b in BP.rows}
+        if tot <= 0 or not mine:
+            continue
+        k = 0
+        for a in sorted({a for b in mine for a in atks(BP.rows[b])}):
+            c = [get(al, AT.rows[a], f) for f in ELEM_CORR]
+            if not (max(c) > 0 and min(c) == 0):
+                continue
+            if users[a] - mine:
+                shared += 1
+                continue
+            v = int(round(sum(p * x for p, x in zip(base, c)) / tot))
+            if v <= 0:
+                continue
+            for f in ELEM_CORR:
+                struct.pack_into('<' + al[f][1], AT.rows[a], al[f][0], v)
+            k += 1
+        if k:
+            done[SHARED_SKILL_LAYER].append('%d 战技 %d（%d 行）' % (wid, sid, k))
     ctx.bnd.put('AtkParam_Pc.param', AT.serialize())
     ctx.report.append('分元素的招式（动作值按原武器的原版面板统一成一个）：%s%s%s' % (
-        '；'.join('%s %s' % (zh, '、'.join(done[zh])) for _, zh in ELEM_LAYERS if done[zh]) or '没有',
+        '；'.join('%s %s' % (zh, '、'.join(done[zh])) for zh in [z for _, z in ELEM_LAYERS] + [SHARED_SKILL_LAYER] if done[zh]) or '没有',
         '；和别的武器共用的 %d 行没动' % shared if shared else '',
         '；几把面板不同的本体共用一个变体（照编号最小的算）：%s' % mixed if mixed else ''))
 

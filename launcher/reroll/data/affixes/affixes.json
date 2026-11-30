@@ -1,7 +1,7 @@
 {
  "_说明": "词条库（阶段 1：迁移原包的词条）。由 dev\\item_system\\extract_affixes.py 从 RNG Lands 原包提取，不要手改；规则见 dev\\item_system\\词条一览.md、设计文档.md 第 8 节。权重 / 分布里的数字都是原包里的件数。",
  "source": "packs\\Ruby\\recommended increased difficulty",
- "time": "2026-11-27 15:29:05",
+ "time": "2026-11-29 19:16:56",
  "rarities": [
   "Common",
   "Rare",
@@ -15244,34 +15244,34 @@
    },
    "vals": {
     "Epic": [
-     "60"
+     "23"
     ],
     "Rare": [
-     "43"
+     "16"
     ],
     "Common": [
-     "30"
+     "11"
     ],
     "Legendary": [
-     "80"
+     "30"
     ]
    },
    "text": {
     "Epic": {
-     "en": "Increase damage of final hit in attack chain by 60%",
-     "zh": "连续攻击的最后一记攻击伤害＋60％"
+     "en": "Increase damage of final hit in attack chain by 23%",
+     "zh": "连续攻击的最后一记攻击伤害＋23％"
     },
     "Rare": {
-     "en": "Increase damage of final hit in attack chain by 43%",
-     "zh": "连续攻击的最后一记攻击伤害＋43％"
+     "en": "Increase damage of final hit in attack chain by 16%",
+     "zh": "连续攻击的最后一记攻击伤害＋16％"
     },
     "Common": {
-     "en": "Increase damage of final hit in attack chain by 30%",
-     "zh": "连续攻击的最后一记攻击伤害＋30％"
+     "en": "Increase damage of final hit in attack chain by 11%",
+     "zh": "连续攻击的最后一记攻击伤害＋11％"
     },
     "Legendary": {
-     "en": "Increase damage of final hit in attack chain by 80%",
-     "zh": "连续攻击的最后一记攻击伤害＋80％"
+     "en": "Increase damage of final hit in attack chain by 30%",
+     "zh": "连续攻击的最后一记攻击伤害＋30％"
     }
    },
    "tal": {
@@ -15310,27 +15310,27 @@
      "0": {
       "prec": 0.1,
       "c": {
-       "Common": 30.0,
-       "Rare": 43.0,
-       "Epic": 60.0,
-       "Legendary": 80.0
+       "Common": 11.0,
+       "Rare": 16.0,
+       "Epic": 23.0,
+       "Legendary": 30.0
       }
      }
     },
     "r": {
      "Common": {
-      "lo": 21.875,
-      "hi": 38.125,
-      "c": 30.0,
-      "mu": 30.0,
-      "sigma": 4.0625,
+      "lo": 7.875,
+      "hi": 14.125,
+      "c": 11.0,
+      "mu": 11.0,
+      "sigma": 1.5625,
       "tpl": [
        "连续攻击的最后一记攻击伤害＋{0}％",
        "Increase damage of final hit in attack chain by {0}%"
       ],
       "span": [
-       "连续攻击的最后一记攻击伤害＋21.9~38.1％",
-       "Increase damage of final hit in attack chain by 21.9~38.1%"
+       "连续攻击的最后一记攻击伤害＋7.9~14.1％",
+       "Increase damage of final hit in attack chain by 7.9~14.1%"
       ],
       "rows": [
        7002800
@@ -15380,18 +15380,18 @@
       ]
      },
      "Rare": {
-      "lo": 34.625,
-      "hi": 53.375,
-      "c": 43.0,
-      "mu": 42.55562,
-      "sigma": 5.1875,
+      "lo": 12.75,
+      "hi": 20.25,
+      "c": 16.0,
+      "mu": 15.75517,
+      "sigma": 2.125,
       "tpl": [
        "连续攻击的最后一记攻击伤害＋{0}％",
        "Increase damage of final hit in attack chain by {0}%"
       ],
       "span": [
-       "连续攻击的最后一记攻击伤害＋34.6~53.4％",
-       "Increase damage of final hit in attack chain by 34.6~53.4%"
+       "连续攻击的最后一记攻击伤害＋12.8~20.2％",
+       "Increase damage of final hit in attack chain by 12.8~20.2%"
       ],
       "rows": [
        7002810
@@ -15441,18 +15441,18 @@
       ]
      },
      "Epic": {
-      "lo": 49.1875,
-      "hi": 72.3125,
-      "c": 60.0,
-      "mu": 59.71541,
-      "sigma": 6.15625,
+      "lo": 18.625,
+      "hi": 27.375,
+      "c": 23.0,
+      "mu": 23.0,
+      "sigma": 2.1875,
       "tpl": [
        "连续攻击的最后一记攻击伤害＋{0}％",
        "Increase damage of final hit in attack chain by {0}%"
       ],
       "span": [
-       "连续攻击的最后一记攻击伤害＋49.2~72.3％",
-       "Increase damage of final hit in attack chain by 49.2~72.3%"
+       "连续攻击的最后一记攻击伤害＋18.6~27.4％",
+       "Increase damage of final hit in attack chain by 18.6~27.4%"
       ],
       "rows": [
        7002820
@@ -15502,18 +15502,18 @@
       ]
      },
      "Legendary": {
-      "lo": 67.5,
-      "hi": 92.5,
-      "c": 80.0,
-      "mu": 80.0,
-      "sigma": 6.25,
+      "lo": 25.625,
+      "hi": 34.375,
+      "c": 30.0,
+      "mu": 30.0,
+      "sigma": 2.1875,
       "tpl": [
        "连续攻击的最后一记攻击伤害＋{0}％",
        "Increase damage of final hit in attack chain by {0}%"
       ],
       "span": [
-       "连续攻击的最后一记攻击伤害＋67.5~92.5％",
-       "Increase damage of final hit in attack chain by 67.5~92.5%"
+       "连续攻击的最后一记攻击伤害＋25.6~34.4％",
+       "Increase damage of final hit in attack chain by 25.6~34.4%"
       ],
       "rows": [
        7002830
