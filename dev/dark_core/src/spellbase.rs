@@ -56,7 +56,7 @@ fn orb_of(held: [Option<f32>; 2]) -> f32 {
 
 /// 这把武器（带强化等级的编号）的法术补正面板；不是法器 = None
 pub(super) fn catalyst_panel(repo: &SoloParamRepository, pid: i32, stats: [u32; 5]) -> Option<f32> {
-    spellbase_mox_filter::spell_panel(repo, pid, stats, false)
+    spellbase_mox_filter::spell_panel(repo, pid, stats, None)
 }
 
 pub fn tick() {

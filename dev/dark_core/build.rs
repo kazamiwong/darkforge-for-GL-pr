@@ -3,8 +3,6 @@
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-mod build_mox_filter;
-
 fn git(args: &[&str]) -> Option<String> {
     let o = Command::new("git").args(["-c", "safe.directory=*"]).args(args).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -34,5 +32,4 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
-    build_mox_filter::watch_git();
 }

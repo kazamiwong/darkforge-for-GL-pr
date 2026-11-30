@@ -6,6 +6,7 @@ use super::*;
 use crate::data::Metrics;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub(super) const F_CONDS: usize = 31;
 pub(super) const F_VIS: usize = 9;
@@ -106,8 +107,8 @@ struct FilterFrame {
     count: usize,
     /// 数值状态：None = 没有快照，Some(false) = 还没算完，Some(true) = 算完（左栏按钮文案用）
     metrics_done: Option<bool>,
-    /// 选项行用的去重列表（缓存命中时带上；没赶上 = 空，那一帧显示「（无）」即可）
-    lists: DedupLists,
+    /// 选项行用的去重列表（缓存命中时带上；没赶上 = 空，那一帧显示「（无）」即可）。Arc：绘制帧只加引用计数，不克隆列表
+    lists: Arc<DedupLists>,
 }
 
 fn cat_of(t: u16) -> usize {
@@ -347,31 +348,20 @@ fn parse_preset(text: &str) -> Option<(bool, bool, usize, bool, Vec<Cond>)> {
         if fields.len() < 6 { return None; }
         let kind = all_kinds().into_iter().find(|k| format!("{:?}", k) == fields[0])?;
         let slot = all_kinds().iter().position(|k| *k == kind)?;
+        // 手改坏的预设里可能有 NaN / 无穷：NaN 不等于自己，条件比较永远「变了」，每帧都要重筛
+        let fin = |s: &str| -> Option<f32> { Some(f32::from_bits(s.parse().ok()?)).filter(|x| x.is_finite()) };
         conds[slot] = Some(Cond {
             kind,
             on: parse_bool(fields[1])?,
             ge: parse_bool(fields[2])?,
-            num: f32::from_bits(fields[3].parse().ok()?),
-            num2: f32::from_bits(fields[4].parse().ok()?),
+            num: fin(fields[3])?,
+            num2: fin(fields[4])?,
             idx: fields[5].parse().ok()?,
             set: fields[6..].iter().map(|x| unesc(x)).collect(),
         });
     }
     if conds.iter().any(Option::is_none) { return None; }
     Some((and, preview, sort.min(SORT_N - 1), asc, conds.into_iter().flatten().collect()))
-}
-
-fn reset_filter_default(f: &mut FilterState) {
-    f.and = true;
-    f.preview = false;
-    f.sort = 0;
-    f.asc = false;
-    f.conds = all_kinds().into_iter().map(|kind| Cond { kind, ..Cond::default() }).collect();
-    f.csel = 0;
-    f.ctop = 0;
-    f.top = 0;
-    f.rsel = 0;
-    f.sort_menu = None;
 }
 
 fn set_tip(w: &mut Workshop, ok: bool, text: String) {
@@ -403,8 +393,8 @@ fn load_filter(w: &mut Workshop) {
         w.f.asc = asc;
         w.f.conds = conds;
         for c in &mut w.f.conds {
-            // 旧版多选的 set 残留一律清掉（词条现在按显示项单选，流派 / 异常是单选）
-            if matches!(c.kind, Kind::Spec | Kind::School | Kind::Status) { c.set.clear(); }
+            // 具体类型 / 武器词条 / 流派按存的值认（下次筛选时按值找序号），别的条件不用 set
+            if by_value(c.kind) { c.set.truncate(1); } else { c.set.clear(); }
         }
         w.f.csel = 0;
         w.f.ctop = 0;
@@ -413,14 +403,14 @@ fn load_filter(w: &mut Workshop) {
         w.f.sort_menu = None;
         true
     } else {
-        reset_filter_default(&mut w.f);
+        // 没有预设或读不懂：当前条件留着（以前直接恢复默认，没保存的条件就丢了）
         false
     };
     let on = w.f.conds.iter().filter(|c| c.on).count();
     // 诊断日志：预设加载结果与生效条件数，用于区分加载失败和加载后条件不符。
     crate::dlog(&format!("filter preset load ok={} sort_item={} asc={} on={}", ok as u8, w.f.sort, w.f.asc, on));
     let msg = if ok { w.t("已加载筛选", "Filter loaded").to_string() }
-        else { w.t("未找到有效预设，已恢复默认筛选", "No valid preset; defaults restored").to_string() };
+        else { w.t("没有找到保存的筛选", "No saved filter found").to_string() };
     set_tip(w, ok, msg);
     w.refresh_views();
 }
@@ -435,11 +425,36 @@ pub(super) struct Cond {
     /// 预设格式兼容保留，恒 -1，不再使用：31 项筛选每项只有一个阈值（用户 2026-11-29 复核确认，
     /// 旧版行内第二阈值判定为编写错误已删；字段留着是为了 1.0.0 预设格式不变）
     num2: f32,
-    /// 旧版「词条多选」的遗留存储：现在词条按当前显示项单选（matches 只认 idx），这里只在预设里读写不参与匹配，
-    /// 加载时把三类多选残留清空。字段保留是为了预设格式不变（审查报告 F3）。
+    /// 具体类型 / 武器词条 / 流派选中的值（set[0]：类型编号 / 词条的键 / 流派名）。这三样的选项列表按当前背包现排，
+    /// 换快照、换角色后序号会指到别的值，所以匹配认值、序号每次筛选时按值重新找（审查 2026-11-30）；别的条件不用
     set: Vec<String>,
     /// 单选项（稀有度、类别、具体类型等）
     idx: usize,
+}
+
+/// 选项会随背包变的条件：存值不存序号（Cond::set）
+fn by_value(k: Kind) -> bool {
+    matches!(k, Kind::Wtype | Kind::Spec | Kind::School)
+}
+
+/// 选项序号 → 值（具体类型 0 是「不限」，没有值）
+fn choice_value(k: Kind, idx: usize, lists: &DedupLists) -> Option<String> {
+    match k {
+        Kind::Wtype => idx.checked_sub(1).and_then(|i| lists.types.get(i)).map(|t| t.to_string()),
+        Kind::Spec => lists.specs.get(idx).cloned(),
+        Kind::School => lists.schools.get(idx).cloned(),
+        _ => None,
+    }
+}
+
+/// 值 → 现在的选项序号；列表里没有了 = None
+fn value_pos(k: Kind, v: &str, lists: &DedupLists) -> Option<usize> {
+    match k {
+        Kind::Wtype => v.parse::<u16>().ok().and_then(|t| lists.types.iter().position(|&x| x == t)).map(|p| p + 1),
+        Kind::Spec => lists.specs.iter().position(|x| x == v),
+        Kind::School => lists.schools.iter().position(|x| x == v),
+        _ => None,
+    }
 }
 
 impl Default for Cond {
@@ -496,10 +511,11 @@ pub(crate) struct FilterState {
     /// 玩家是否按过「开始筛选」。每次打开装备工坊随 FilterState::default 重置；
     /// 同一工坊会话里换快照不清，避免误切到筛选页就自动算全部武器。
     pub(super) metrics_confirmed: bool,
-    /// 已写过快照汇总日志的代数，避免同一快照在 refresh 时重复写。
-    diag_snap_gen: u64,
     /// 去重列表缓存（具体类型 / 武器词条 / 流派），按快照代数存：选项绘制每帧要用，现算是每帧 878 件的重复劳动
-    lists_cache: Option<(u64, DedupLists)>,
+    lists_cache: Option<(u64, Arc<DedupLists>)>,
+    /// 上次算筛选结果时的 (快照代数, 条件)：只在筛选页、这两样变了才重算（审查 2026-11-30：以前任何一页打字、
+    /// 每个增量包都在全部武器上重筛重排一遍）
+    view_key: Option<(u64, FilterKey)>,
 }
 
 impl FilterState {
@@ -516,56 +532,29 @@ impl FilterState {
 
     pub(super) fn toggle_and(&mut self) {
         self.and = !self.and;
-        crate::dlog(&format!("筛选：同时生效 {}", if self.and { "开" } else { "关（任一）" }));
     }
     pub(super) fn toggle_preview(&mut self) { self.preview = !self.preview; }
 
     /// 玩家按「开始筛选」：允许数值批发起；同一工坊会话只认一次。
     pub(super) fn confirm_metrics(&mut self) { self.metrics_confirmed = true; }
 
-    /// 物理基础条件的专属日志；放在状态修改函数里，鼠标和键盘 / 手柄都能记到。
-    fn log_phys(&self, i: usize, action: &str) {
-        let Some(c) = self.conds.get(i) else { return };
-        if c.kind != Kind::PhysB { return; }
-        crate::dlog(&format!(
-            "筛选：物理基础 {} 启用{} 阈值{}",
-            action, c.on, c.num
-        ));
-    }
-
-    /// 超限条件的专用日志：诊断实机上的阈值 / 比较符是否真的改到了
-    fn log_overlimit(&self, i: usize, action: &str) {
-        let Some(c) = self.conds.get(i) else { return };
-        if c.kind != Kind::Overlimit { return; }
-        crate::dlog(&format!(
-            "超限条件：{} 启用={} 比较符={} 阈值={}",
-            action, c.on, if c.ge { ">=" } else { "<=" }, c.num
-        ));
-    }
-
     pub(super) fn toggle_enable(&mut self, i: usize) {
         self.ensure();
         if let Some(c) = self.conds.get_mut(i) { c.on = !c.on; }
-        self.log_phys(i, "启停");
-        self.log_overlimit(i, "启停");
     }
     pub(super) fn toggle_cmp(&mut self, i: usize) {
         self.ensure();
         if let Some(c) = self.conds.get_mut(i) { c.ge = !c.ge; }
-        self.log_overlimit(i, "比较");
     }
     pub(super) fn clear_one(&mut self, i: usize) {
         self.ensure();
         if let Some(c) = self.conds.get_mut(i) {
             *c = Cond { kind: c.kind, ..Cond::default() };
         }
-        self.log_phys(i, "清除");
-        self.log_overlimit(i, "清除");
     }
     pub(super) fn clear_all(&mut self) {
         self.ensure();
         for c in &mut self.conds { *c = Cond { kind: c.kind, ..Cond::default() }; }
-        self.log_phys(Kind::PhysB as usize, "清除筛选");
     }
 
     /// 选项类条件的最后一个序号（0 = 不限）
@@ -583,12 +572,21 @@ impl FilterState {
             c.num = (c.num + d as f32 * c.kind.step()).clamp(0.0, top);
         } else {
             c.idx = c.idx.saturating_add_signed(d as isize).min(max_idx);
+            // 换了选项：值在下次筛选时按新序号取（sync_choices）
+            if by_value(c.kind) { c.set.clear(); }
         }
-        // 诊断日志：异常类别 / 流派是排序取值的关键输入，只记录选择后的 idx。
-        if c.kind == Kind::Status { crate::dlog(&format!("filter cond status idx={}", c.idx)); }
-        else if c.kind == Kind::School { crate::dlog(&format!("filter cond school idx={}", c.idx)); }
-        self.log_phys(i, "调值");
-        self.log_overlimit(i, "调值");
+    }
+
+    /// 选项类条件的值和序号对齐：没有值的按序号取值；有值的按值找现在的序号，列表里没有了序号放到列表外
+    /// （显示存的值、筛不出武器），不会悄悄换成别的值
+    fn sync_choices(&mut self, lists: &DedupLists) {
+        for c in self.conds.iter_mut().filter(|c| by_value(c.kind)) {
+            match c.set.first() {
+                None => c.set.extend(choice_value(c.kind, c.idx, lists)),
+                Some(v) => c.idx = value_pos(c.kind, v, lists).unwrap_or(usize::MAX),
+            }
+            c.set.truncate(1);
+        }
     }
 
     pub(super) fn toggle_sort_menu(&mut self) {
@@ -622,24 +620,20 @@ impl FilterState {
     pub(super) fn toggle_order(&mut self) {
         self.asc = !self.asc;
         self.sort_menu = None;
-        // 诊断日志：记录倒序切换，便于排查排序方向相关反馈。
-        crate::dlog(&format!("filter sort asc={}", self.asc));
     }
     pub(super) fn pick_sort(&mut self, i: usize) {
         self.sort = i.min(SORT_N - 1);
         self.sort_menu = None;
-        // 诊断日志：记录选中的排序项及当前方向。
-        crate::dlog(&format!("filter sort item={} asc={}", self.sort, self.asc));
     }
 
     /// 去重列表走缓存（按快照代数）；缓存没赶上（数值没算完的那段 apply 没跑）就现算一份，不写回
-    fn dedup_lists(&self, snap_gen: u64, s: Option<&Snap>, l: usize) -> DedupLists {
+    fn dedup_lists(&self, snap_gen: u64, s: Option<&Snap>, l: usize) -> Arc<DedupLists> {
         if let Some((g, lists)) = &self.lists_cache {
             if *g == snap_gen {
                 return lists.clone();
             }
         }
-        s.map(|s| DedupLists::build(s, l)).unwrap_or_default()
+        Arc::new(s.map(|s| DedupLists::build(s, l)).unwrap_or_default())
     }
 
     fn choices(&self, i: usize, s: Option<&Snap>, l: usize, _codex: &Codex, snap_gen: u64) -> Vec<String> {
@@ -652,7 +646,7 @@ impl FilterState {
         let Some(c) = self.conds.get(i) else { return Vec::new() };
         match c.kind {
             Kind::Rarity => std::iter::once(any_name(l)).chain(RAR_NAME[l].iter().map(|x| x.to_string())).collect(),
-            Kind::Wcat => std::iter::once(any_name(l)).chain(CAT_NAMES[l].iter().map(|x| x.to_string())).collect(),
+            Kind::Wcat => std::iter::once(any_name(l)).chain(CAT_NAMES[l][1..].iter().map(|x| x.to_string())).collect(),
             Kind::Wtype => std::iter::once(any_name(l)).chain(lists.types.iter().map(|t| wtype_name(*t, l).to_string())).collect(),
             Kind::Assault => vec![any_name(l), if l == 0 { "是".into() } else { "Yes".into() }, if l == 0 { "否".into() } else { "No".into() }],
             Kind::Spec => lists.specs.clone(),
@@ -691,12 +685,16 @@ impl FilterState {
         let cmp = |v: f32, n: f32| if c.ge { v >= n } else { v <= n };
         if c.kind.category() {
             return match c.kind {
-                Kind::Spec => {
-                    lists.specs.get(c.idx.min(lists.specs.len().saturating_sub(1))).is_some_and(|k| w.spec == *k)
-                }
+                Kind::Spec => match c.set.first() {
+                    Some(v) => w.spec == *v,
+                    None => lists.specs.get(c.idx).is_some_and(|k| w.spec == *k),
+                },
                 Kind::School => {
                     let vals = school_values(m, l);
-                    lists.schools.get(c.idx.min(lists.schools.len().saturating_sub(1))).is_some_and(|k| vals.contains(k))
+                    match c.set.first() {
+                        Some(v) => vals.contains(v),
+                        None => lists.schools.get(c.idx).is_some_and(|k| vals.contains(k)),
+                    }
                 }
                 Kind::Status => {
                     let i = c.idx.min(STATUS_NAMES[l].len().saturating_sub(1));
@@ -707,10 +705,13 @@ impl FilterState {
         }
         match c.kind {
             Kind::Rarity => c.idx == 0 || w.rar.min(3) + 1 == c.idx,
-            Kind::Wcat => c.idx <= 1 || cat_of(w.wtype) + 1 == c.idx,
+            Kind::Wcat => c.idx == 0 || cat_of(w.wtype) == c.idx,
             Kind::Wtype => {
                 if c.idx == 0 { true } else {
-                    lists.types.get(c.idx - 1).is_some_and(|&t| t == w.wtype)
+                    match c.set.first() {
+                        Some(v) => v.parse::<u16>().ok() == Some(w.wtype),
+                        None => lists.types.get(c.idx - 1).is_some_and(|&t| t == w.wtype),
+                    }
                 }
             }
             Kind::Assault => c.idx == 0 || if m.assault { c.idx == 1 } else { c.idx == 2 },
@@ -740,14 +741,14 @@ impl FilterState {
                     lists.types.iter().position(|&t| t == w.wtype).map_or(0.0, |p| (p + 1) as f32)
                 }
                 Some(Kind::Spec) => {
-                    lists.specs.iter().position(|x| *x == w.spec).map_or(0.0, |p| p as f32)
+                    lists.specs.iter().position(|x| *x == w.spec).map_or(0.0, |p| (p + 1) as f32)
                 }
                 Some(Kind::Assault) => if m.assault { 1.0 } else { 2.0 },
                 Some(Kind::Locked) => if w.locked { 1.0 } else { 2.0 },
                 Some(Kind::Discard) => if w.discard { 1.0 } else { 2.0 },
                 Some(Kind::School) => {
                     let vals = school_values(m, l);
-                    vals.first().and_then(|x| lists.schools.iter().position(|y| y == x)).map_or(0.0, |p| p as f32)
+                    vals.first().and_then(|x| lists.schools.iter().position(|y| y == x)).map_or(0.0, |p| (p + 1) as f32)
                 }
                 Some(Kind::Status) => m.status_first as f32,
                 Some(kind) => {
@@ -765,17 +766,14 @@ impl FilterState {
         let Some(s) = snap else { return };
         let l = s.lang.min(1);
         // 快照换代就重一份去重列表（选项 / 匹配 / 排序共用）；数值没算完也先存，选项行照样有内容
-        let lists = DedupLists::build(s, l);
+        let lists = match &self.lists_cache {
+            Some((g, x)) if *g == snap_gen => x.clone(),
+            _ => Arc::new(DedupLists::build(s, l)),
+        };
         self.lists_cache = Some((snap_gen, lists.clone()));
-        if !s.metrics_done { return; }
-        // 诊断日志：每个新快照只写一条异常统计汇总，避免 refresh 刷屏。
-        if snap_gen != self.diag_snap_gen {
-            self.diag_snap_gen = snap_gen;
-            let status_nonzero = s.metrics.values().filter(|m| m.status_vals.iter().any(|v| *v != 0.0)).count();
-            let first_nonzero = s.metrics.values().filter(|m| m.status_first != 0).count();
-            crate::dlog(&format!("filter snap mst={} status_nonzero={} first_nonzero={}", s.mst_rows, status_nonzero, first_nonzero));
-        }
         self.ensure();
+        self.sync_choices(&lists);
+        if !s.metrics_done { return; }
         let codex = Codex::default();
         for (i, w) in s.weapons.iter().enumerate() {
             let Some(m) = s.metrics.get(&w.idx) else { continue };
@@ -785,14 +783,6 @@ impl FilterState {
             }
             let ok = if hits.is_empty() { true } else if self.and { hits.iter().all(|x| *x) } else { hits.iter().any(|x| *x) };
             if ok { out.push(i); }
-        }
-        if self.conds.get(Kind::Overlimit as usize).is_some_and(|c| c.on) {
-            let active: Vec<String> = self.conds.iter().filter(|c| c.on).map(|c| format!("{:?}", c.kind)).collect();
-            // 诊断日志：只记统计（原来把每件通过的武器都列进去，878 件时单条几十 KB，不符合低量日志的定位）
-            crate::dlog(&format!(
-                "筛选超限结果：同时生效={} 启用条件={:?} 通过={}",
-                self.and, active, out.len()
-            ));
         }
         let k = self.key();
         // 每件武器的主值只算一次，比较器读预存值（原来每比一次现算两个 key，878 件时是平方级开销）
@@ -912,14 +902,15 @@ impl Workshop {
                     else { self.f.csel += 1; }
                 }
                 // 高亮上下移动时视口跟随：选到屏幕外的条目也能看见（排序菜单同款行为）
-                fit_top(&mut self.f.ctop, self.f.csel, F_VIS, F_CONDS, true);
+                fit_top(&mut self.f.ctop, self.f.csel, F_VIS, F_CONDS, self.follow);
                 // LB/RB 和摇杆左右同效：只做左右切换（用户 2026-11-29 重述的按键表）
                 if a.nav_left || a.lb { self.f.focus = Focus::Tool; self.f.tool = 0; }
                 if a.nav_right || a.rb { self.f.focus = Focus::Result; }
-                let l = self.lang().min(1);
-                let max_idx = self.f.max_idx(csel, self.snap.as_ref(), l, &self.codex, self.snap_gen);
-                if a.left { self.f.step_clamped(self.f.csel, -1, max_idx); }
-                if a.right { self.f.step_clamped(self.f.csel, 1, max_idx); }
+                if a.left || a.right {
+                    let l = self.lang().min(1);
+                    let max_idx = self.f.max_idx(self.f.csel, self.snap.as_ref(), l, &self.codex, self.snap_gen);
+                    self.f.step_clamped(self.f.csel, if a.left { -1 } else { 1 }, max_idx);
+                }
                 if a.b { self.reqs.push(Req::Close); return; }
                 // BACK：数值类条件的 ≥/≤ 切换（选项类没有比较符，不响应）
                 if a.back && self.f.conds.get(self.f.csel).is_some_and(|c| c.kind.numeric()) {
@@ -937,7 +928,7 @@ impl Workshop {
                 if up { self.f.rsel = self.f.rsel.saturating_sub(1); }
                 if down { self.f.rsel = (self.f.rsel + 1).min(n.saturating_sub(1)); }
                 // 高亮上下移动时视口跟随（条件列表同款）
-                fit_top(&mut self.f.top, self.f.rsel, RESULT_VIS, n, true);
+                fit_top(&mut self.f.top, self.f.rsel, RESULT_VIS, n, self.follow);
                 // 十字键左右在结果区无作用（用户按键表：仅用于筛选项目调整），左右切换走摇杆 / LB/RB
                 if a.nav_left || a.lb { self.f.focus = Focus::Cond; }
                 if a.nav_right || a.rb || a.a { self.f.focus = Focus::Act; }
@@ -1022,6 +1013,11 @@ impl Workshop {
         let Some(s) = self.snap.as_ref() else { return };
         let Some(&pos) = self.v_filter.get(self.f.rsel) else { return };
         let Some(w) = s.weapons.get(pos).cloned() else { return };
+        let can_ovl = s.ovl_view[0].contains(&pos);
+        if i == 5 && !can_ovl {
+            self.msg = Some((false, self.t("这把武器不能超限", "This armament can't be overlimited").to_string()));
+            return;
+        }
         match i {
             0 => self.reqs.push(Req::Discard(w.idx)),
             1 => self.f.pending = Some(1),
@@ -1049,8 +1045,8 @@ impl Workshop {
                 self.otop = 0;
                 self.ocol = 0;
                 self.refresh_views();
-                let target = self.v_ovl.iter().position(|&x| x == pos).unwrap_or(0);
-                self.osel = target;
+                // 超限页的武器栏只列能超限的（上面查过在不在）；搜索 / 筛选都清了，这里找得到
+                self.osel = self.v_ovl.iter().position(|&x| x == pos).unwrap_or(0);
             }
             _ => return,
         }
@@ -1081,13 +1077,13 @@ impl Workshop {
     /// 有一件还没弃置就批量弃置；全已弃置才是批量取消。
     fn batch_discard_mark(&self, ids: &[u32]) -> bool {
         let Some(s) = self.snap.as_ref() else { return false };
-        ids.iter().filter_map(|k| s.weapons.iter().find(|w| w.idx == *k)).any(|w| !w.discard)
+        ids.iter().filter_map(|k| s.wpos.get(k).and_then(|&p| s.weapons.get(p))).any(|w| !w.discard)
     }
 
     /// 有一件还没锁定就批量锁定；全已锁定才是批量取消锁定。
     fn batch_lock_mark(&self, ids: &[u32]) -> bool {
         let Some(s) = self.snap.as_ref() else { return false };
-        ids.iter().filter_map(|k| s.weapons.iter().find(|w| w.idx == *k)).any(|w| !w.locked)
+        ids.iter().filter_map(|k| s.wpos.get(k).and_then(|&p| s.weapons.get(p))).any(|w| !w.locked)
     }
 
     /// 弹窗标题按当前数据算方向，和实际发出的请求一致。
@@ -1257,7 +1253,7 @@ impl Workshop {
                 d.sprite("MENU_FL_Cursor_Wide", x - 8.0, ry + 2.0, w + 16.0, F_ROWS - 4.0, 1.0);
             }
             let col = if c.on { GOLD } else { DIM };
-            d.text_mid(x + 12.0, ry + 16.0, 17.0, col, 1.0, if c.on { "■" } else { "□" });
+            d.text_mid(x + 2.0, ry + 16.0, 15.0, col, 1.0, if c.on { self.t("开", "On") } else { self.t("关", "Off") });
             self.hit(x, ry, 24.0, F_ROWS, Hit::FEnable(i));
             d.text_clip(x + 26.0, ry + 6.0, w - 38.0, 17.0, col, 1.0, &c.kind.label(l, codex));
             let choices = self.f.choices_from(i, &frame.lists, l);
@@ -1268,13 +1264,16 @@ impl Workshop {
                 } else {
                     format!("{}{:.1}", mark, c.num)
                 }
-            } else if choices.is_empty() {
-                self.t("（无）", "(none)").to_string()
             } else {
-                if c.kind == Kind::Spec {
-                    choices.get(c.idx.min(choices.len().saturating_sub(1))).map(|k| codex.key_name(k, l)).unwrap_or_default()
-                } else {
-                    choices.get(c.idx.min(choices.len().saturating_sub(1))).map(|k| if c.kind == Kind::Spec { codex.key_name(k, l) } else { k.clone() }).unwrap_or_default()
+                // 选项列表里没有存的值（换了背包）时显示存的值，这时筛不出武器
+                let pick = choices.get(c.idx).cloned().or_else(|| c.set.first().map(|v| match c.kind {
+                    Kind::Wtype => v.parse::<u16>().map_or_else(|_| v.clone(), |t| wtype_name(t, l).to_string()),
+                    _ => v.clone(),
+                }));
+                match pick {
+                    Some(k) if c.kind == Kind::Spec => codex.key_name(&k, l),
+                    Some(k) => k,
+                    None => self.t("（无）", "(none)").to_string(),
                 }
             };
             d.text_clip(x + 26.0, ry + 30.0, w - 150.0, 16.0, TEXT, if c.on { 1.0 } else { 0.6 }, &val);
@@ -1290,7 +1289,7 @@ impl Workshop {
             self.hit(x + w - 102.0, ry, 24.0, F_ROWS, Hit::FClear(i));
             self.hit(x + w - 76.0, ry, step, F_ROWS, Hit::FStep(i, -1));
             self.hit(x + w - 44.0, ry, step, F_ROWS, Hit::FStep(i, 1));
-            // 行首「□/■」开关命中区宽 24：从这里 x+24 起步，消掉 2px 重叠（审查报告 F13）
+            // 行首「开 / 关」命中区宽 24：从这里 x+24 起步，消掉 2px 重叠（审查报告 F13）
             self.hit(x + 24.0, ry, w - 152.0, F_ROWS, Hit::FCond(i));
         }
         self.bar(d, Scroll::FCond, x + w + 8.0, ly, F_ROWS * F_VIS as f32, top, F_VIS, F_CONDS);
@@ -1398,7 +1397,13 @@ impl Workshop {
     fn draw_filter_confirm(&mut self, d: &mut Draw, _l: usize) {
         let Some(act) = self.f.pending else { return };
         let l1 = self.batch_confirm_title(act);
-        let l2 = self.t("穿着的、锁定的会自动跳过；锁定时会取消弃置。", "Worn and locked ones are skipped; locking clears discard marks.");
+        let l2 = if act == 1 {
+            self.t("穿着的、锁定的会自动跳过。", "Worn and locked ones are skipped.")
+        } else if self.batch_lock_mark(&self.batch_lock_targets()) {
+            self.t("锁定的武器同时取消弃置。", "Locking also clears discard marks.")
+        } else {
+            self.t("解锁后可以弃置、出售、回收。", "Unlocked armaments can be discarded, sold or recycled.")
+        };
         // 原版对话框横条：渐隐深色带 + 对话框图 + 上下两条金色光线
         d.rect(-2000.0, -2000.0, 6000.0, 6000.0, [0, 0, 0], 0.5);
         d.band(-100.0, 400.0, 2120.0, 280.0, 0.92);
@@ -1434,6 +1439,35 @@ pub(super) fn on_new_snap(w: &mut Workshop) {
     w.f.metrics_asked = false;
 }
 
+/// 筛选页的结果列表（filter.rs refresh_views 每次都调）：不在筛选页不算；(快照代数, 条件) 没变不算。
+/// 重算后选中的还是同一把武器；这把被筛掉了（比如条件是「弃置：否」、刚弃置了它）而焦点在动作区，焦点退回结果区，
+/// 免得再按一下 A 就操作了顶上来的下一把
+pub(super) fn refresh(w: &mut Workshop) {
+    if w.page != 6 {
+        return;
+    }
+    let key = (w.snap_gen, w.f.key());
+    if w.f.view_key.as_ref() == Some(&key) {
+        return;
+    }
+    let sel = w.snap.as_ref().and_then(|s| w.v_filter.get(w.f.rsel).and_then(|&p| s.weapons.get(p)).map(|x| x.idx));
+    let snap = w.snap.as_ref();
+    let vf = &mut w.v_filter;
+    w.f.apply(snap, w.snap_gen, vf);
+    // apply 会把选项类条件的值补上，存补完的条件，下次比较才不会白算一遍
+    w.f.view_key = Some((w.snap_gen, w.f.key()));
+    let now = sel.and_then(|k| w.snap.as_ref().and_then(|s| w.v_filter.iter().position(|&p| s.weapons.get(p).is_some_and(|x| x.idx == k))));
+    match now {
+        Some(p) => w.f.rsel = p,
+        None => {
+            if w.f.focus == Focus::Act {
+                w.f.focus = Focus::Result;
+            }
+            w.f.rsel = w.f.rsel.min(w.v_filter.len().saturating_sub(1));
+        }
+    }
+}
+
 pub(super) fn loading(w: &Workshop) -> bool {
     w.f.metrics_asked && !w.snap.as_ref().is_some_and(|s| s.metrics_done)
 }
@@ -1452,7 +1486,7 @@ pub(super) fn request_metrics(w: &mut Workshop) {
 pub(super) fn asks(w: &Workshop, s: &Snap) -> Vec<Ask> {
     near(&w.v_filter, w.f.top, LIST_VIS, LIST_MARGIN, w.f.rsel)
         .into_iter()
-        .map(|p| Ask::W(s.weapons[p].idx))
+        .filter_map(|p| s.weapons.get(p).map(|w| Ask::W(w.idx)))
         .collect()
 }
 
@@ -1985,7 +2019,7 @@ mod tests {
     }
 
     #[test]
-    fn spec_filters_by_displayed_candidate_without_set() {
+    fn spec_filter_keeps_its_value() {
         let mut t = String::from("lang\t0\nw\t1\t3\t0\t0\t1\t0\t5\tdr_test\t0\t1\n");
         t += "m\t1\t1\t0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t1\t0\t\n";
         t += "mdone\n";
@@ -1997,9 +2031,43 @@ mod tests {
         w.f.conds[idx].on = true;
         w.f.conds[idx].idx = 0;
         w.f.conds[idx].set.clear();
-        w.f.conds[idx].set.push("dr_wrong".to_string());
         w.refresh_views();
-        assert_eq!(w.v_filter, vec![0], "当前显示的武器词条应直接参与筛选");
+        assert_eq!(w.v_filter, vec![0], "没有存值时按显示的选项筛");
+        assert_eq!(w.f.conds[idx].set, vec!["dr_test".to_string()], "筛的时候把值存下");
+        // 存的值背包里没有了（换了角色 / 加载别处存的预设）：筛不出，不换成列表里同一位置的别的词条
+        w.f.conds[idx].set = vec!["dr_gone".to_string()];
+        w.refresh_views();
+        assert!(w.v_filter.is_empty());
+        assert_eq!(w.f.conds[idx].idx, usize::MAX, "序号放到列表外");
+        w.filter_step(idx, -1);
+        assert_eq!(w.f.conds[idx].idx, 0, "再按左右回到列表里");
+        w.refresh_views();
+        assert_eq!(w.v_filter, vec![0]);
+    }
+
+    #[test]
+    fn wtype_filter_follows_value_across_snapshots() {
+        // 两种类型 3 / 5（w 行第 5 列）；选中 5，换一个多了类型 1 的快照，序号变了，仍然筛类型 5
+        let mut t = String::from("lang\t0\nw\t1\t3\t0\t0\t3\t0\t1\t-\t0\t1\nw\t2\t3\t0\t0\t5\t0\t2\t-\t0\t2\n");
+        let m = |k: u32| format!("m\t{k}\t1\t0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t100,0,0,0,0\t10,0,0,0,0\t100\t0,0,0,0,0\t0\t5.0\t0,0,0,0,0\t1\t0\t\n");
+        t += &m(1);
+        t += &m(2);
+        let mut w = Workshop::default();
+        w.set_snap(Snap::parse(&(t.clone() + "mdone\n")));
+        w.page = 6;
+        w.f.ensure();
+        let i = Kind::Wtype as usize;
+        w.f.conds[i].on = true;
+        w.f.conds[i].idx = 2;
+        w.refresh_views();
+        assert_eq!(w.f.conds[i].set, vec!["5".to_string()]);
+        let hit = |w: &Workshop| w.v_filter.iter().map(|&p| w.snap.as_ref().unwrap().weapons[p].wtype).collect::<Vec<_>>();
+        assert_eq!(hit(&w), vec![5]);
+        let t2 = t + "w\t3\t3\t0\t0\t1\t0\t3\t-\t0\t3\n" + &m(3) + "mdone\n";
+        w.set_snap(Snap::parse(&t2));
+        w.refresh_views();
+        assert_eq!(w.f.conds[i].idx, 3, "类型 1 排到前面，5 的序号从 2 变成 3");
+        assert_eq!(hit(&w), vec![5]);
     }
 
     #[test]
@@ -2676,28 +2744,6 @@ mod tests {
         assert_eq!(w.f.sort_top, SORT_N - SORT_VIS);
         w.f.ensure_sort_top(0);
         assert_eq!(w.f.sort_top, 0);
-    }
-
-    #[test]
-    fn reset_filter_default_restores_expected_state() {
-        let mut f = FilterState::default();
-        f.ensure();
-        f.and = false;
-        f.preview = true;
-        f.sort = SORT_N - 1;
-        f.asc = true;
-        f.conds[Kind::PhysB as usize].on = true;
-        reset_filter_default(&mut f);
-        assert!(f.and, "默认同时生效");
-        assert!(!f.preview);
-        assert_eq!(f.sort, 0);
-        assert!(!f.asc);
-        assert_eq!(f.conds.len(), F_CONDS);
-        assert!(!f.conds[Kind::PhysB as usize].on);
-        assert_eq!(f.csel, 0);
-        assert_eq!(f.ctop, 0);
-        assert_eq!(f.top, 0);
-        assert_eq!(f.rsel, 0);
     }
 
     #[test]

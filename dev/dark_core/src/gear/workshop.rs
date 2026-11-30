@@ -379,6 +379,7 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
             if !patch.is_empty() {
                 w.patch.0 = w.patch.0.wrapping_add(1);
                 w.patch.1.push_str(&patch);
+                workshop_mox_filter::mark_rows(&mut w.weapons, &patch);
             }
         });
     }
@@ -405,6 +406,7 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
             if !patch.is_empty() {
                 w.patch.0 = w.patch.0.wrapping_add(1);
                 w.patch.1.push_str(&patch);
+                workshop_mox_filter::mark_rows(&mut w.weapons, &patch);
             }
         });
     }
@@ -425,6 +427,7 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
             if !patch.is_empty() {
                 w.patch.0 = w.patch.0.wrapping_add(1);
                 w.patch.1.push_str(&patch);
+                workshop_mox_filter::mark_rows(&mut w.weapons, &patch);
             }
         });
     }
@@ -522,8 +525,10 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
         with(|w| {
             (w.armor, w.weapons) = (armor, weapons);
             w.metric_pos = next;
-            w.patch.0 = w.patch.0.wrapping_add(1);
-            w.patch.1.push_str(&s);
+            if !s.is_empty() {
+                w.patch.0 = w.patch.0.wrapping_add(1);
+                w.patch.1.push_str(&s);
+            }
         });
         if next.is_none() {
             if let Some(start) = with(|w| w.metric_start.take()) {
@@ -654,6 +659,7 @@ pub(super) fn gold_tick(d: &Defs, st: &St, pgd: &PlayerGameData) {
 }
 
 /// 一把武器原版那样的数值（weapon_info 算）
+#[derive(Clone)]
 struct WInfo {
     /// 物理、魔力、火、雷、圣：基础值、加成（需求不够时是负的）
     base: [f32; 5],
@@ -1108,7 +1114,8 @@ fn option_lines(d: &Defs, st: &St, lang: usize, src_idx: u32, k: usize, tgts: &[
 
 /// 筛选页预览：把配方里的补正顶到这把武器的超限上限，再按目标强化等级算一遍面板数值。
 /// 超限上限本身和等级无关（cap_rec），但换算成面板数值要乘目标等级的强化倍率，所以这里重算。
-fn weapon_info_capped(d: &Defs, repo: &SoloParamRepository, rec: &Rec, base: u32, level: u32, stats: [u32; 5]) -> Option<WInfo> {
+/// cm = 法器倍率 × 全能补正倍率（写参数行时补正值乘的那个，gear.rs write_weapon），超限上限也要乘
+fn weapon_info_capped(d: &Defs, repo: &SoloParamRepository, rec: &Rec, base: u32, level: u32, stats: [u32; 5], cm: f32) -> Option<WInfo> {
     let w = repo.get::<EquipParamWeapon>(base)?;
     let rf = repo.get::<ReinforceParamWeapon>(w.reinforce_type_id() as u32 + level)?;
     let b = [
@@ -1122,7 +1129,7 @@ fn weapon_info_capped(d: &Defs, repo: &SoloParamRepository, rec: &Rec, base: u32
     let req = [w.proper_strength(), w.proper_agility(), w.proper_magic(), w.proper_faith(), w.proper_luck()];
     let curves = [w.correct_type_physics(), w.correct_type_magic(), w.correct_type_fire(), w.correct_type_thunder(), w.correct_type_dark()];
     let a = repo.get::<AttackElementCorrectParam>(w.attack_element_correct_id() as u32);
-    let cap = d.items.overlimit.as_ref().and_then(|o| overlimit::cap_rec(&d.lib, rec, o)).map_or(0.0, |x| x.2);
+    let cap = d.items.overlimit.as_ref().and_then(|o| overlimit::cap_rec(&d.lib, rec, o)).map_or(0.0, |x| x.2) * cm;
     let cor: [f32; 5] = match &rec.recipe {
         Recipe::W { cor: c, .. } => std::array::from_fn(|i| if c[i] > 0.0 { cap } else { 0.0 }),
         _ => return None,
@@ -1234,6 +1241,8 @@ fn details(d: &Defs, st: &St, pgd: &PlayerGameData, want: &str, armor: &[IhArmor
                     let msg = ["未读取到参数，请退出重新打开装备工坊", "Parameters not loaded. Exit and reopen the workshop."];
                     let lang = ui_lang();
                     with(|w| w.result = (w.result.0 + 1, format!("err\t{}", msg[lang])));
+                    // 也回一行 mdone：界面按「问过、没算完」判忙，不回的话筛选页一直「计算中」、只有 B 能用（审查 2026-11-30）
+                    out.push_str("mdone\n");
                     log("筛选：未读取到参数，没开始算数值");
                 } else {
                     with(|w| {

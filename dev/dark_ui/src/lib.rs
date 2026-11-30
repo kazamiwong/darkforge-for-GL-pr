@@ -83,11 +83,11 @@ fn local_time() -> LocalTime {
 }
 
 /// 运行日志 dll\dark_ui\dark_ui.log（每次加载重写）：加载、挂钩子、初始化、第一帧、找 dark_core 接口、开关窗口、panic。
-/// 最多 2000 行（诊断期间放宽，方便看筛选操作；写满时记一行说明，之后只记 panic）
+/// 最多 300 行（每开关一次装备工坊记两行，玩得久会写满）；写满时记一行说明，之后只记 panic（再最多 100 行），免得后面出的错看不到
 fn dlog(msg: &str) {
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
-    const MAX: usize = 2000;
+    const MAX: usize = 300;
     static LINES: AtomicUsize = AtomicUsize::new(0);
     static T0: OnceLock<Instant> = OnceLock::new();
     let panic = msg.starts_with("panic");
@@ -561,8 +561,10 @@ impl ImguiRenderLoop for App {
         }
         // 刚关窗口：手柄、键、鼠标都松开了才放行游戏输入（最多等 RELEASE_MAX，防止漏了松开的消息一直挡着）
         if self.release_wait && !self.open {
-            use hudhook::imgui::MouseButton;
-            let held = (pad_buttons() | pad_nav()) != 0 || ui::KB_KEYS.iter().any(|&k| ui.is_key_down(k)) || [MouseButton::Left, MouseButton::Right].iter().any(|&b| ui.is_mouse_down(b));
+            use hudhook::imgui::{Key, MouseButton};
+            // 只等工坊专用的键：W / A / S / D / Q / E / R / F 游戏里也在用（走路、切换……），关窗口后马上按住走路不该被挡 2 秒
+            let keys = [Key::Escape, Key::Backspace, Key::Enter, Key::KeypadEnter, Key::Space, Key::Tab, Key::UpArrow, Key::DownArrow, Key::LeftArrow, Key::RightArrow];
+            let held = (pad_buttons() | pad_nav()) != 0 || keys.iter().any(|&k| ui.is_key_down(k)) || [MouseButton::Left, MouseButton::Right].iter().any(|&b| ui.is_mouse_down(b));
             if !held || self.closed_at.elapsed() > RELEASE_MAX {
                 self.release_wait = false;
             }

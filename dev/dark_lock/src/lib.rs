@@ -376,7 +376,9 @@ fn save_locked(map: &HashMap<Key, String>) {
     if let Some(d) = p.parent() {
         let _ = fs::create_dir_all(d);
     }
-    if fs::write(&p, out).is_err() {
+    // 先写 tmp 再改名（审查 2026-11-30）：写到一半崩了不会留下截断的名单（锁定全丢，锁住的武器就能被卖 / 回收）
+    let tmp = p.with_extension("txt.tmp");
+    if fs::write(&tmp, out).and_then(|_| fs::rename(&tmp, &p)).is_err() {
         log(&format!("锁定名单写不进 {}", p.display()));
     }
 }
@@ -830,7 +832,11 @@ fn discard_file() -> PathBuf {
 
 /// 名单的一行 → (格子, base, 角色名)；说明行、空行、缺列的是 None
 fn discard_line(l: &str) -> Option<(i32, u32, &str)> {
-    lib_mox_filter::discard_line(l)
+    if l.trim().is_empty() || l.starts_with('#') {
+        return None;
+    }
+    let f: Vec<&str> = l.split('\t').collect();
+    Some((f.first()?.trim_start_matches('\u{feff}').parse().ok()?, f.get(2)?.parse().ok()?, *f.get(3)?))
 }
 
 fn with_discarded<R>(who: &Who, f: impl FnOnce(&std::collections::HashSet<u32>) -> R) -> R {

@@ -38,33 +38,36 @@ pub(super) fn metric_lines(d: &Defs, st: &St, pgd: &PlayerGameData, weapons: &[W
     let lang = ui_lang();
     let target = d.lib.rmax.max(5);
     let end = (pos + METRIC_PER_TICK).min(weapons.len());
-    let repo = unsafe { SoloParamRepository::instance() }.ok();
+    // 算到一半参数表没了（回标题 / 读图）：就此收尾，不然每帧空转、界面一直「计算中」（审查 2026-11-30）
+    let Ok(repo) = (unsafe { SoloParamRepository::instance() }) else {
+        log("筛选：参数表读不到了，数值没算完就停下");
+        return ("mdone\n".to_string(), None);
+    };
     let mut out = String::new();
     let mut done = pos;
     let nums = |v: &[f32]| v.iter().map(|x| format!("{x:.1}")).collect::<Vec<_>>().join(",");
     for r in &weapons[pos..end] {
-        let Some(repo) = repo.as_ref() else { break };
         let Some(rec) = st.recs.get(&(0, r.k)) else { done += 1; continue };
         let base = rec_id(&d.items, rec);
         let level = r.pid - base;
-        let (Some(now), Some(pre)) = (
-            weapon_info(repo, base, level, stats),
-            weapon_info_capped(d, repo, rec, base, target, stats),
-        ) else { done += 1; continue };
+        // 法器倍率 × 全能倍率：参数行的补正值就是配方 × 这个数，超限上限同样要乘（以前预览攻击力漏乘，全能和法杖的预览偏高）
         let cm = cast_base(&d.lib, rec).map_or(1.0, |b| b / 100.0) * omni_mult(&d.lib, match &rec.recipe { Recipe::W { cor, .. } => cor, _ => &[0.0; 5] });
+        let Some(now) = weapon_info(repo, base, level, stats) else { done += 1; continue };
+        // 预览那套算不出（目标等级没有强化行）就用当前那套，不让整把武器没数值
+        let pre = weapon_info_capped(d, repo, rec, base, target, stats, cm as f32).unwrap_or_else(|| now.clone());
         let cap_rec = d.items.overlimit.as_ref().and_then(|o| overlimit::cap_rec(&d.lib, rec, o));
         let cap_now = cap_rec.map_or([0.0; 5], |x| {
             std::array::from_fn(|i| if matches!(&rec.recipe, Recipe::W { cor, .. } if cor[i] > 0.0) { x.2 * now.cor_rate[i] * cm as f32 } else { 0.0 })
         });
         // 和「超限」页的说明文字同一个数：这把武器自己的超限上限相对原上限的百分比。
         let ovl_pct = cap_rec.map_or(0.0, |(_, hi, cap, _)| overlimit_pct(hi, cap));
-        let cap_pre = if d.items.overlimit.is_some() { std::array::from_fn(|i| if now.cor[i] > 0.0 { pre.cor[i] * cm as f32 } else { 0.0 }) } else { [0.0; 5] };
+        let cap_pre = if d.items.overlimit.is_some() { std::array::from_fn(|i| if now.cor[i] > 0.0 { pre.cor[i] } else { 0.0 }) } else { [0.0; 5] };
         let (mut mask, mut assault) = (0u8, 0u8);
         let (mut status_vals, mut status_first) = ([0.0; 7], 0usize);
         if let Recipe::W { st: ss, atk, .. } = &rec.recipe {
             mask = status_mask(&d.lib, ss);
             assault = (*atk > 0) as u8;
-            (status_vals, status_first) = status_nums(&d.lib, ss, Some(*repo));
+            (status_vals, status_first) = status_nums(&d.lib, ss, Some(repo));
         }
         let res_names = match &rec.recipe {
             Recipe::W { res, .. } => res.iter().filter(|&&s| s > 0).filter_map(|s| {
@@ -72,8 +75,13 @@ pub(super) fn metric_lines(d: &Defs, st: &St, pgd: &PlayerGameData, weapons: &[W
             }).collect::<Vec<_>>().join(","),
             _ => String::new(),
         };
-        let spell_now = crate::spellbase_mox_filter::filter_spell_power(repo, base, level, stats).unwrap_or(0.0);
-        let spell_pre = crate::spellbase_mox_filter::filter_spell_power(repo, base, target, stats).unwrap_or(0.0);
+        let spell_now = crate::spellbase_mox_filter::filter_spell_power(repo, base, level, stats, None).unwrap_or(0.0);
+        // 预览：+rmax、补正按满超限（同 cap_pre，已乘法器 / 全能倍率）；没有超限数据时照参数行的补正
+        let corr_pre = cap_rec.map(|(_, _, cap, _)| match &rec.recipe {
+            Recipe::W { cor, .. } => std::array::from_fn(|i| if cor[i] > 0.0 { cap * cm as f32 } else { 0.0 }),
+            _ => [0.0; 5],
+        });
+        let spell_pre = crate::spellbase_mox_filter::filter_spell_power(repo, base, target, stats, corr_pre).unwrap_or(0.0);
         out.push_str(&format!(
             "m\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             r.k, r.slot, level,
@@ -115,9 +123,46 @@ pub(super) fn patch_lock(ids: &[u32], discard_ids: &[u32], mark: bool) -> String
     p
 }
 
+/// 发给界面的 wd / wl 增量同样改进这边缓存的武器索引：之后的 wpn 明细行带的锁定列取自这里，
+/// 不改的话没加载明细的武器滚到时又显示成没锁（审查 2026-11-30）
+pub(super) fn mark_rows(weapons: &mut [WRow], patch: &str) {
+    let mut marks: HashMap<u32, (Option<bool>, Option<bool>)> = HashMap::new();
+    for line in patch.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let (Some(&kind), Some(k), Some(v)) = (f.first(), f.get(1).and_then(|k| k.parse::<u32>().ok()), f.get(2)) else { continue };
+        let e = marks.entry(k).or_default();
+        match kind {
+            "wd" => e.0 = Some(*v == "1"),
+            "wl" => e.1 = Some(*v == "1"),
+            _ => {}
+        }
+    }
+    if marks.is_empty() {
+        return;
+    }
+    for r in weapons.iter_mut() {
+        if let Some(&(disc, lock)) = marks.get(&r.k) {
+            if let Some(x) = disc { r.discard = x; }
+            if let Some(x) = lock { r.locked = x; }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mark_rows_follows_patches() {
+        let row = |k| WRow { k, pid: 0, slot: 0, rar: 0, worn: false, locked: false, discard: false, wtype: 0, ovl: false, sort: 0, spec: String::new() };
+        let mut ws = vec![row(1), row(2), row(3)];
+        mark_rows(&mut ws, &patch_lock(&[1, 2], &[2], true));
+        assert_eq!(ws.iter().map(|r| (r.locked, r.discard)).collect::<Vec<_>>(), vec![(true, false), (true, false), (false, false)]);
+        mark_rows(&mut ws, &patch_discard(&[3], true));
+        assert!(ws[2].discard && !ws[2].locked, "弃置只改弃置列");
+        mark_rows(&mut ws, "wl\t1\t0\nwd\tx\t1\nnonsense\n");
+        assert!(!ws[0].locked, "解锁；坏行跳过");
+    }
 
     #[test]
     fn overlimit_pct_matches_overlimit_page() {

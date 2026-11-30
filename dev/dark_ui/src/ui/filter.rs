@@ -10,7 +10,6 @@
 //!     减伤率 = 八种减伤的平均，和重量都是游戏参数里这件现在的数（dark_core 索引 a 行最后两列）。默认 = 穿着的在前、按获得时间（降序 = 新的在前）；
 //!     按稀有度 / 减伤率 / 重量排时一样的再按默认的顺序。换排序时选中的来源跟着走。
 //!     手柄：列表第一行按上到标题栏（落在词条筛选上），左右在 排序 / 升降序 / 词条筛选 之间走，A 打开 / 切换，X 恢复默认。
-use super::ui_mox_filter::FilterKey;
 use super::reforge::wtype_name;
 use super::*;
 
@@ -70,7 +69,6 @@ pub(super) struct ViewKey {
     kcat: usize,
     q: [String; 7],
     kf: [Vec<String>; 4],
-    f: FilterKey,
     sort: usize,
     asc: bool,
 }
@@ -142,6 +140,8 @@ impl Workshop {
 
     /// 页签、关键词、词条筛选、快照变了就重算列表；关键词或筛选一变回到第一行
     pub(super) fn refresh_views(&mut self) {
+        // 筛选页自己有一套键（条件 + 快照代数），只在筛选页算
+        ui_mox_filter::refresh(self);
         let key = ViewKey {
             gen_: self.snap_gen,
             filter: self.filter.min(4),
@@ -150,7 +150,6 @@ impl Workshop {
             kcat: self.kcat,
             q: self.query.clone(),
             kf: self.kf.clone(),
-            f: self.f.key(),
             sort: self.sort.min(SORT_N - 1),
             asc: self.asc,
         };
@@ -184,9 +183,6 @@ impl Workshop {
             self.v_tgt.clear();
             self.tgt_rank.clear();
         }
-        let snap = self.snap.as_ref();
-        let vf = &mut self.v_filter;
-        self.f.apply(snap, self.snap_gen, vf);
         self.v_k = self.codex_filtered(key.kcat, &t[5]);
         // 百科搜索：这一类没有结果就跳到第一个有结果的类别
         if self.v_k.is_empty() && !t[5].is_empty() && old.as_ref().is_some_and(|o| o.q[5] != key.q[5]) {

@@ -192,6 +192,10 @@ fn main() {
     ws.set_mode(std::env::var("DR_MODE").ok().and_then(|m| m.parse().ok()).unwrap_or(0));
     ws.codex = dark_ui::ui::Codex::parse(&lib, &std::fs::read_to_string(Path::new(&args[2]).join("dr_frames.txt")).unwrap_or_default());
     ws.set_snap(snap);
+    // 直接停在某一页（环境变量 DR_PAGE：0 继承、1 重铸、2 超限、5 百科、6 筛选）
+    if let Some(p) = std::env::var("DR_PAGE").ok().and_then(|p| p.parse().ok()) {
+        ws.page = p;
+    }
     ws.fonts = ids.map(|f| f.map(dark_ui::ui::UiFont));
     let mut tex = PTex { assets: &assets, imgs: HashMap::new(), sprites: HashMap::new(), icons: HashMap::new() };
     let keys: Vec<&str> = std::iter::once("wait").chain(args[6..].iter().map(|k| k.as_str())).chain(["wait", "wait"]).collect();

@@ -494,7 +494,7 @@ impl Workshop {
             s.merge(text);
         }
         // 搜索文字来了列表要重算
-        // wd / wl 是弃置 / 锁定标记增量：要刷新筛选结果，但快照代数不能变（数值不用重算）
+        // wd / wl（弃置 / 锁定标记）、m / mdone（筛选数值）也要刷新列表：代数 +1，筛选页的去重列表、结果跟着重算
         if text.lines().any(|l| l.starts_with("wd\t") || l.starts_with("wl\t") || l.starts_with("sa\t") || l.starts_with("sw\t") || l == "sdone" || l.starts_with("m\t") || l == "mdone") {
             self.snap_gen += 1;
         }
@@ -892,6 +892,13 @@ impl Workshop {
             }
         };
         let data_busy = self.page == 6 && ui_mox_filter::data_busy(self);
+        // 筛选页算数值的时候（几秒）也能用 LT / RT 换页（审查 2026-11-30）
+        if data_busy && !self.waiting && self.f.pending.is_none() && (a.lt || a.rt) {
+            let ps = self.pages();
+            let i = ps.iter().position(|&p| p == self.page).unwrap_or(0);
+            self.page = ps[if a.rt { (i + 1) % ps.len() } else { (i + ps.len() - 1) % ps.len() }];
+            return;
+        }
         if self.waiting || data_busy || self.snap.is_none() {
             // 重算（data_busy）期间弹窗开着：按 B 是取消弹窗，不是关整个工坊（审查报告 F10）
             if a.b && !self.waiting {

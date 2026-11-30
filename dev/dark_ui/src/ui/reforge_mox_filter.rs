@@ -67,11 +67,16 @@ pub(super) fn draw_wdetail_at(w: &mut Workshop, d: &mut Draw, wp: &Wpn, x: f32, 
     let pv = if pct.abs() >= 0.5 { format!("{:.0}", pct.round()) } else { "-".to_string() };
     row(d, bx, by, w.t("超限", "Overlimit"), &pv, if pct > 0.0 { [240, 200, 80] } else { DIM });
     by += 30.0;
-    let caps = cap.unwrap_or([0.0; 5]);
+    // 没有预览数值（数值批还没算到这把）时显示当前补正，金色 = 当前已超过原上限（同重铸页）
+    let caps = cap.unwrap_or_else(|| wp.cor.map(|c| c.max(0) as f32));
     for s in 0..5 {
         let c = caps[s];
-        let v = if c > 0.0 { format!("{c:.1}") } else { "-".to_string() };
-        let over = wp.ocap[s].is_some_and(|o| o[3] > o[2] + 1e-3);
+        let v = match (cap, c > 0.0) {
+            (_, false) => "-".to_string(),
+            (Some(_), true) => format!("{c:.1}"),
+            (None, true) => format!("{c:.0}"),
+        };
+        let over = wp.ocap[s].is_some_and(|o| if cap.is_some() { o[3] > o[2] + 1e-3 } else { o[0] > o[2] + 1e-3 });
         row(d, bx, by, STAT[l][s], &v, if over { [240, 200, 80] } else if c > 0.0 { TEXT } else { DIM });
         by += 30.0;
     }

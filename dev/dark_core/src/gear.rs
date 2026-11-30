@@ -3619,18 +3619,6 @@ fn discard_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), k
     Ok((msg, vec![k], now))
 }
 
-/// 背包里这把生成武器的 (格位, base, 参数行 id)：按配方序号找，穿着 / 不在背包里的也能拿到格位。
-fn weapon_slot_base(d: &Defs, st: &St, pgd: &PlayerGameData, k: u32) -> Option<(i32, u32, u32)> {
-    let rec = st.recs.get(&(0, k))?;
-    let base = rec_id(&d.items, rec);
-    let pid = pgd.equipment.equip_inventory_data.items_data.normal_entries().iter().enumerate().find_map(|(i, e)| {
-        let it = e.as_option()?;
-        (it.item_id.category() as u8 == INV_CAT[0] && it.quantity > 0 && it.item_id.param_id() / 10000 * 10000 == base)
-            .then_some((i as i32, it.item_id.param_id()))
-    })?;
-    Some((pid.0, base, pid.1))
-}
-
 pub(in crate::gear) fn discard_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), ids: &[u32], mark: bool) -> Result<([String; 2], Vec<u32>, bool), [String; 2]> {
     gear_mox_filter::discard_set_apply(d, st, pgd, who, ids, mark)
 }

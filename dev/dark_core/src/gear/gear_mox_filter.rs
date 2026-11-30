@@ -7,18 +7,11 @@ use windows::core::{s, w};
 
 use super::*;
 
-/// 名单的一行 → (格子, base, 角色名)。兼容旧版把角色名和 base 写反的坏行。
+/// 名单的一行 → (格子, base, 角色名)：格子 <TAB> 0 <TAB> base <TAB> 角色名；缺列、不是数字的不认
 pub(super) fn discard_fields(l: &str) -> Option<(i32, u32, &str)> {
     let f: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
     if f.len() < 4 { return None; }
-    let slot = f[0].trim_start_matches('\u{feff}').parse::<i32>().ok()?;
-    if let Ok(base) = f[2].parse::<u32>() {
-        Some((slot, base, f[3]))
-    } else if let Ok(base) = f[3].parse::<u32>() {
-        Some((slot, base, f[2]))
-    } else {
-        None
-    }
+    Some((f[0].trim_start_matches('\u{feff}').parse::<i32>().ok()?, f[2].parse::<u32>().ok()?, f[3]))
 }
 
 /// 生成一行正确格式的弃置记录：格子 <TAB> 0 <TAB> base <TAB> 角色名
@@ -26,32 +19,9 @@ pub(super) fn discard_row(who: &(i32, String), base: u32) -> String {
     format!("{}\t0\t{}\t{}", who.0, base, who.1)
 }
 
-/// 名单全文（没有这个文件就是空的）。读到旧坏行就顺手改正写回。
+/// 名单全文（没有这个文件就是空的）
 pub(super) fn discard_text() -> String {
-    let p = data_dir().join(DISCARD_FILE);
-    let raw = fs::read_to_string(&p).unwrap_or_default();
-    if raw.is_empty() { return raw; }
-    let mut keep: Vec<String> = Vec::new();
-    let mut fixed = false;
-    for l in raw.lines() {
-        let l = l.trim_end_matches('\r');
-        if l.trim().is_empty() || l.starts_with('#') { continue; }
-        let f: Vec<&str> = l.split('\t').collect();
-        if f.len() >= 4 && f[2].parse::<u32>().is_err() && f[3].parse::<u32>().is_ok() {
-            keep.push(format!("{}\t{}\t{}\t{}", f[0], f[1], f[3], f[2]));
-            fixed = true;
-        } else {
-            keep.push(l.to_string());
-        }
-    }
-    if !fixed { return raw; }
-    discard_save(&keep);
-    let mut out = String::from("# 格子\t类别（0 武器）\t编号（生成武器的 base = 参数行 id / 10000 * 10000）\t角色名\n");
-    for l in keep {
-        out.push_str(&l);
-        out.push('\n');
-    }
-    out
+    fs::read_to_string(data_dir().join(DISCARD_FILE)).unwrap_or_default()
 }
 
 /// 名单里这个角色的 base 编号
@@ -97,18 +67,19 @@ pub(in crate::gear) fn discard_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData
     let e = |zh: &str, en: &str| [zh.to_string(), en.to_string()];
     let locked = st.who.as_ref().map(|w| locked_keys(&rec_read(LOCK_FILE).unwrap_or_default(), w)).unwrap_or_default();
     let (eq, _) = equipped(pgd);
+    let inv = inv_bases(pgd);
     let mut pairs: Vec<(u32, u32)> = Vec::new();
     let mut skipped = 0usize;
     for &k in ids {
-        let Some((_slot, base, pid)) = weapon_slot_base(d, st, pgd, k) else { skipped += 1; continue };
+        let Some((base, pid)) = slot_base(d, st, &inv, k) else { skipped += 1; continue };
         if eq.contains(&pid) || locked.contains(&(0, base)) { skipped += 1; continue; }
         pairs.push((k, base));
     }
     if pairs.is_empty() {
         return Err(e("没有可以弃置的武器（穿着的、锁定的不算）", "No armaments can be marked (worn and locked ones don't count)"));
     }
-    let mut bases: Vec<u32> = Vec::new();
-    for &(_, b) in &pairs { if !bases.contains(&b) { bases.push(b); } }
+    let mut seen = HashSet::new();
+    let bases: Vec<u32> = pairs.iter().map(|&(_, b)| b).filter(|b| seen.insert(*b)).collect();
     let (keep, changed_bases) = discard_apply_lines(&discard_text(), who, &bases, mark);
     if changed_bases.is_empty() {
         return Err(e("这些武器的弃置标记本来还没变", "The discard marks were already up to date"));
@@ -116,7 +87,7 @@ pub(in crate::gear) fn discard_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData
     discard_save(&keep);
     let changed = changed_bases.len();
     log(&format!("批量弃置：{} {} {changed} 把，跳过 {} 把", who.1, if mark { "标记" } else { "取消" }, skipped));
-    let changed_ids: Vec<u32> = pairs.iter().filter(|(_, b)| changed_bases.contains(b)).map(|(k, _)| *k).collect();
+    let changed_ids = ids_of_bases(&pairs, &changed_bases);
     let tail = if skipped > 0 { format!("（跳过 {} 把）", skipped) } else { String::new() };
     let msg = if mark {
         [format!("已弃置 {changed} 把{tail}"), format!("{changed} armaments marked as discarded{tail}")]
@@ -124,6 +95,23 @@ pub(in crate::gear) fn discard_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData
         [format!("已取消弃置 {changed} 把{tail}"), format!("{changed} armaments unmarked{tail}")]
     };
     Ok((msg, changed_ids, mark))
+}
+
+/// 背包里的生成武器：base → 参数行 id（同 base 只会有一把）。批量时扫一次（审查 2026-11-30：以前每把各扫一遍背包）
+fn inv_bases(pgd: &PlayerGameData) -> HashMap<u32, u32> {
+    pgd.equipment.equip_inventory_data.items_data.normal_entries().iter().filter_map(|e| {
+        let it = e.as_option()?;
+        (it.item_id.category() as u8 == INV_CAT[0] && it.quantity > 0).then(|| (it.item_id.param_id() / 10000 * 10000, it.item_id.param_id()))
+    }).fold(HashMap::new(), |mut m, (b, p)| {
+        m.entry(b).or_insert(p); // 同 weapon_slot_base：取背包里第一把
+        m
+    })
+}
+
+/// 配方序号 → (base, 参数行 id)，不在背包里的 None（同 weapon_slot_base，查的是 inv_bases 建好的表）
+fn slot_base(d: &Defs, st: &St, inv: &HashMap<u32, u32>, k: u32) -> Option<(u32, u32)> {
+    let base = rec_id(&d.items, st.recs.get(&(0, k))?);
+    inv.get(&base).map(|&pid| (base, pid))
 }
 
 static LOCK_SET_FN: AtomicUsize = AtomicUsize::new(0);
@@ -142,6 +130,31 @@ fn lock_set_call(slot: i32, base: u32, mark: bool) -> u32 {
     unsafe { f(slot, 0, base, mark as u32) }
 }
 
+static LOCK_SET_MANY_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// 一批 base 一次交给 dark_lock（dr_lock_set_many：名单只写一次）；老的 dark_lock 没有这个导出就逐把 dr_lock_set
+fn lock_set_many_call(bases: &[u32], mark: bool) -> Vec<u32> {
+    type F = unsafe extern "C" fn(u32, *const u32, u32, u32, *mut u8) -> u32;
+    let mut f = LOCK_SET_MANY_FN.load(Ordering::Relaxed);
+    if f == 0 {
+        let p = unsafe { GetModuleHandleW(w!("dark_lock.dll")) }.ok().and_then(|m| unsafe { GetProcAddress(m, s!("dr_lock_set_many")) });
+        match p {
+            Some(p) => {
+                f = p as usize;
+                LOCK_SET_MANY_FN.store(f, Ordering::Relaxed);
+            }
+            None => return bases.iter().map(|&b| lock_set_call(0, b, mark)).collect(),
+        }
+    }
+    let f: F = unsafe { std::mem::transmute::<usize, F>(f) };
+    let mut out = vec![0u8; bases.len()];
+    let n = unsafe { f(0, bases.as_ptr(), bases.len() as u32, mark as u32, out.as_mut_ptr()) };
+    if n as usize != bases.len() {
+        return vec![0; bases.len()];
+    }
+    out.into_iter().map(u32::from).collect()
+}
+
 /// 名单按 base 存，界面按配方序号更新；同 base 的多把都要回，且不能重复。
 fn ids_of_bases(pairs: &[(u32, u32)], bases: &[u32]) -> Vec<u32> {
     let want: HashSet<u32> = bases.iter().copied().collect();
@@ -154,20 +167,22 @@ fn ids_of_bases(pairs: &[(u32, u32)], bases: &[u32]) -> Vec<u32> {
 pub(in crate::gear) fn lock_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), ids: &[u32], mark: bool) -> Result<([String; 2], Vec<u32>, Vec<u32>), [String; 2]> {
     let e = |zh: &str, en: &str| [zh.to_string(), en.to_string()];
     let disc_before = if mark { discard_keys(&discard_text(), who) } else { HashSet::new() };
+    let inv = inv_bases(pgd);
     let mut pairs: Vec<(u32, u32)> = Vec::new();
     let mut bases: Vec<u32> = Vec::new();
+    let mut seen = HashSet::new();
     let mut skipped = 0usize;
     for &k in ids {
-        let Some((_slot, base, _)) = weapon_slot_base(d, st, pgd, k) else { skipped += 1; continue };
+        let Some((base, _)) = slot_base(d, st, &inv, k) else { skipped += 1; continue };
         pairs.push((k, base));
-        if !bases.contains(&base) { bases.push(base); }
+        if seen.insert(base) { bases.push(base); }
     }
     if pairs.is_empty() {
         return Err(e("没有可以锁定的武器（不在背包里的不算）", "No armaments can be locked (ones outside the inventory don't count)"));
     }
     let mut changed_bases: Vec<u32> = Vec::new();
-    for base in &bases {
-        match lock_set_call(0, *base, mark) {
+    for (base, r) in bases.iter().zip(lock_set_many_call(&bases, mark)) {
+        match r {
             2 => changed_bases.push(*base),
             1 => {}
             _ => skipped += 1,
@@ -175,7 +190,7 @@ pub(in crate::gear) fn lock_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData, w
     }
     let cleared_bases: Vec<u32> = if mark {
         let after = discard_keys(&discard_text(), who);
-        disc_before.iter().copied().filter(|b| bases.contains(b) && !after.contains(b)).collect()
+        disc_before.iter().copied().filter(|b| seen.contains(b) && !after.contains(b)).collect()
     } else {
         Vec::new()
     };
@@ -215,10 +230,9 @@ mod tests {
     }
 
     #[test]
-    fn discard_fields_tolerate_swapped_legacy_rows() {
+    fn discard_rows_are_slot_kind_base_name() {
         assert_eq!(discard_fields("2\t0\t240010000\t褪色者"), Some((2, 240010000, "褪色者")));
-        assert_eq!(discard_fields("2\t0\t褪色者\t240010000"), Some((2, 240010000, "褪色者")), "旧坏行也按角色+base认");
-        assert_eq!(discard_keys("2\t0\t褪色者\t240010000\n", &(2, "褪色者".into())), HashSet::from([240010000]));
+        assert_eq!(discard_fields("2\t0\t褪色者\t240010000"), None, "base 不是数字的不认");
         assert_eq!(discard_row(&(2, "褪色者".into()), 240010000), "2\t0\t240010000\t褪色者");
     }
 
