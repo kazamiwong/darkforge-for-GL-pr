@@ -23,13 +23,16 @@ use crate::data::{Aff, CurseRow, NmFam, Opt, Piece, Prev, Snap, Wpn, NM_SLOTS};
 mod codex;
 mod curse;
 mod filter;
+mod ui_mox_filter;
 mod overlimit;
 mod pinyin;
 mod reforge;
+mod reforge_mox_filter;
 mod seal;
 
 pub use codex::Codex;
 use filter::{Picker, ViewKey};
+use ui_mox_filter::FilterState;
 
 /// 一张已经能画的图
 #[derive(Clone, Copy)]
@@ -67,6 +70,12 @@ pub enum Req {
     Overlimit { cat: u32, k: u32, n: u32 },
     /// 弃置 / 取消弃置一把生成武器（「超限」页武器栏第 4 个按钮，配方序号）
     Discard(u32),
+    /// 筛选页：批量弃置（mark = true）或取消弃置
+    DiscardSet { ids: Vec<u32>, mark: bool },
+    /// 筛选页：锁定 / 解锁一把
+    Lock { k: u32, mark: bool },
+    /// 筛选页：批量锁定 / 解锁
+    LockSet { ids: Vec<u32>, mark: bool },
     /// 魇印：把第 fam 种刻进第 slot 位（None = 取下）
     Seal { slot: usize, fam: Option<usize> },
     /// 防具词条升级：配方序号 k 的第 i 条
@@ -85,6 +94,8 @@ const TEXT_MID: f32 = 0.42;
 // 手柄按键（XINPUT_GAMEPAD_*）；左摇杆推到底也算十字键（lib.rs 合进来）
 pub const P_UP: u16 = 0x0001;
 pub const P_START: u16 = 0x0010;
+/// BACK 键（筛选页数值条件的 ≥/≤ 切换用）。位值与摇杆板 PN_UP 相同，但按钮板 / 摇杆板分离（见 F1），互不串线
+pub const P_BACK: u16 = 0x0020;
 pub const P_DOWN: u16 = 0x0002;
 pub const P_LEFT: u16 = 0x0004;
 pub const P_RIGHT: u16 = 0x0008;
@@ -97,16 +108,30 @@ pub const P_Y: u16 = 0x8000;
 /// 扳机（XInput 里是模拟量，lib.rs 按到一半以上算按下，借 XInput 没用的两位）
 pub const P_LT: u16 = 0x0400;
 pub const P_RT: u16 = 0x0800;
+/// 手柄左摇杆推到底：独立导航小板（lib.rs 的 nav_bits 单独一块位板，与按键 / 扳机的板互不干扰；
+/// 这几个位值与 XInput 的 BACK / L3 / R3 原始按键位相同，但只在摇杆小板里用，按键板不写它们）
+pub const PN_UP: u16 = 0x0020;
+pub const PN_DOWN: u16 = 0x0040;
+pub const PN_LEFT: u16 = 0x0080;
+pub const PN_RIGHT: u16 = 0x0400;
 
 /// 这一帧的操作
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Act {
+    /// 方向键 / 手柄十字键：筛选页条件栏的数值 −/+
     pub up: bool,
     pub down: bool,
     pub left: bool,
     pub right: bool,
+    /// WASD / 手柄左摇杆：焦点和按钮选择，和方向键分通道
+    pub nav_up: bool,
+    pub nav_down: bool,
+    pub nav_left: bool,
+    pub nav_right: bool,
     pub lb: bool,
     pub rb: bool,
+    /// 手柄 BACK 键：筛选页数值条件的 ≥/≤ 切换
+    pub back: bool,
     pub a: bool,
     pub b: bool,
     pub x: bool,
@@ -170,6 +195,9 @@ enum Scroll {
     KRow,
     KRel,
     Pick,
+    FResult,
+    FCond,
+    FSort,
 }
 
 /// 要过的明细（换快照前不再要）
@@ -215,6 +243,23 @@ enum Hit {
     WTab(usize),
     Forge,
     QuickForge,
+    /// 筛选页
+    FCalc,
+    FSave,
+    FLoad,
+    FAnd,
+    FPreview,
+    FCond(usize),
+    FEnable(usize),
+    FStep(usize, i32),
+    FCmp(usize),
+    FClear(usize),
+    FClearAll,
+    FSortBtn,
+    FSortOrd,
+    FSortRow(usize),
+    FAct(usize),
+    FResult(usize),
     Tab(usize),
     Src(usize),
     Aff(usize),
@@ -228,6 +273,8 @@ pub struct Workshop {
     pub snap: Option<Snap>,
     /// 上一次执行的结果（成功, 文字）
     pub msg: Option<(bool, String)>,
+    /// 筛选页保存/加载的短提示（成功, 文字, 剩余秒数），不干扰 self.msg
+    pub filter_tip: Option<(bool, String, f32)>,
     /// 等 dark_core 回结果
     pub waiting: bool,
     /// 当前栏：0 来源、1 词条、2 目标、3 位置
@@ -292,8 +339,10 @@ pub struct Workshop {
     loading: u32,
     search_asked: bool,
     /// 各页的关键词（序号 = page）；词条筛选（继承 / 重铸 / 超限武器 / 超限防具）；词条筛选窗口
-    query: [String; 6],
+    query: [String; 7],
     kf: [Vec<String>; 4],
+    /// 筛选页状态（条件 / 排序 / 结果操作）
+    pub(super) f: FilterState,
     picker: Option<Picker>,
     /// 正在输入（键盘不当操作）、下一帧把焦点给输入框；手柄 / 方向键的光标在标题栏上（head_at：继承页 0 排序、1 升降序、2 词条筛选；别的页只有筛选）
     typing: bool,
@@ -310,6 +359,7 @@ pub struct Workshop {
     /// 筛选后的列表（pieces / weapons / 词条的位置）和算它们用的条件（filter.rs 的 refresh_views）；快照的代数
     v_src: Vec<usize>,
     v_wpn: Vec<usize>,
+    v_filter: Vec<usize>,
     v_ovl: Vec<usize>,
     v_k: Vec<usize>,
     view_key: Option<ViewKey>,
@@ -324,6 +374,7 @@ impl Default for Workshop {
         Workshop {
             snap: None,
             msg: None,
+            filter_tip: None,
             waiting: false,
             col: 0,
             sel: [0; 4],
@@ -371,6 +422,7 @@ impl Default for Workshop {
             search_asked: false,
             query: Default::default(),
             kf: Default::default(),
+            f: FilterState::default(),
             picker: None,
             typing: false,
             focus_search: false,
@@ -383,6 +435,7 @@ impl Default for Workshop {
             tgt_rank: HashMap::new(),
             v_src: Vec::new(),
             v_wpn: Vec::new(),
+            v_filter: Vec::new(),
             v_ovl: Vec::new(),
             v_k: Vec::new(),
             view_key: None,
@@ -404,7 +457,7 @@ impl Workshop {
         match self.mode {
             1 => &[3],
             2 => &[4],
-            _ => &[5, 0, 1, 2],
+            _ => &[5, 0, 1, 2, 6],
         }
     }
 
@@ -430,6 +483,7 @@ impl Workshop {
         self.snap = Some(snap);
         self.asked.clear();
         self.search_asked = false;
+        ui_mox_filter::on_new_snap(self);
         self.snap_gen += 1;
         self.refresh_views();
     }
@@ -440,14 +494,17 @@ impl Workshop {
             s.merge(text);
         }
         // 搜索文字来了列表要重算
-        if text.lines().any(|l| l.starts_with("sa\t") || l.starts_with("sw\t") || l == "sdone") {
+        // wd / wl 是弃置 / 锁定标记增量：要刷新筛选结果，但快照代数不能变（数值不用重算）
+        if text.lines().any(|l| l.starts_with("wd\t") || l.starts_with("wl\t") || l.starts_with("sa\t") || l.starts_with("sw\t") || l == "sdone" || l.starts_with("m\t") || l == "mdone") {
             self.snap_gen += 1;
         }
     }
 
     /// 刚要过明细（lib.rs 这几帧每帧都取结果）
     pub fn loading(&self) -> bool {
-        self.loading > 0 || (self.search_asked && !self.snap.as_ref().is_some_and(|s| s.search_done))
+        self.loading > 0
+            || (self.search_asked && !self.snap.as_ref().is_some_and(|s| s.search_done))
+            || (self.page == 6 && ui_mox_filter::loading(self))
     }
 
     /// 这一帧用得到的明细（看得见的行，前后各留一点余量）里还没要过的，一次要齐。滚动时余量里的行先到，滚进来就已经有了
@@ -461,6 +518,9 @@ impl Workshop {
             self.search_asked = true;
             self.reqs.push(Req::Want("s\n".to_string()));
             self.loading = 30;
+        }
+        if self.page == 6 {
+            ui_mox_filter::request_metrics(self);
         }
         let asks = self.asks();
         let Some(s) = &self.snap else { return };
@@ -505,6 +565,7 @@ impl Workshop {
                 let v = near(self.oview(), self.otop, LIST_VIS, LIST_MARGIN, self.osel);
                 if self.otab == 0 { v.into_iter().map(|p| Ask::W(s.weapons[p].idx)).collect() } else { v.into_iter().map(|p| Ask::A(s.pieces[p].idx)).collect() }
             }
+            6 => ui_mox_filter::asks(self, s),
             _ => Vec::new(),
         }
     }
@@ -785,7 +846,7 @@ impl Workshop {
     // ------------------------------------------------------------ 操作
     /// 手柄（按下的那一下 + 连发，lib.rs 算好）、键盘合成这一帧的操作
     /// typing = 正在往输入框里打字（键盘这时不当操作，手柄照常）
-    pub fn keys(ui: &Ui, pressed: u16, typing: bool) -> Act {
+    pub fn keys(ui: &Ui, pressed: u16, nav_pressed: u16, typing: bool) -> Act {
         // 方向键按住连发（翻列表）；其他键按一下只算一下：按住回车不会一路点到确定（以前 ImGui 默认连发，每 50 毫秒算按一次）
         let k = |key: Key| !typing && ui.is_key_pressed(key);
         let once = |key: Key| !typing && ui.is_key_pressed_no_repeat(key);
@@ -795,6 +856,10 @@ impl Workshop {
             down: pressed & P_DOWN != 0 || k(Key::DownArrow),
             left: pressed & P_LEFT != 0 || k(Key::LeftArrow),
             right: pressed & P_RIGHT != 0 || k(Key::RightArrow),
+            nav_up: nav_pressed & PN_UP != 0 || k(Key::W),
+            nav_down: nav_pressed & PN_DOWN != 0 || k(Key::S),
+            nav_left: nav_pressed & PN_LEFT != 0 || k(Key::A),
+            nav_right: nav_pressed & PN_RIGHT != 0 || k(Key::D),
             lb: pressed & P_LB != 0 || once(Key::PageUp),
             rb: pressed & P_RB != 0 || once(Key::PageDown),
             a: pressed & P_A != 0 || once(Key::Enter) || once(Key::KeypadEnter) || once(Key::Space),
@@ -803,6 +868,7 @@ impl Workshop {
             y: pressed & P_Y != 0 || once(Key::R),
             lt: pressed & P_LT != 0 || once(Key::Q),
             rt: pressed & P_RT != 0 || once(Key::E),
+            back: pressed & P_BACK != 0,
             filter: pressed & P_START != 0 || (once(Key::F) && !ctrl),
             search: once(Key::Slash) || (once(Key::F) && ctrl),
         }
@@ -812,11 +878,33 @@ impl Workshop {
         if a != Act::default() {
             self.follow = true;
         }
-        if self.waiting || self.snap.is_none() {
+        // 非筛选页：WASD / 左摇杆仍按普通方向用，保持原来的手柄导航；
+        // 筛选页保持双通道，方向键管数值，导航键管焦点。
+        let a = if self.page == 6 {
+            a
+        } else {
+            Act {
+                up: a.up || a.nav_up,
+                down: a.down || a.nav_down,
+                left: a.left || a.nav_left,
+                right: a.right || a.nav_right,
+                ..a
+            }
+        };
+        let data_busy = self.page == 6 && ui_mox_filter::data_busy(self);
+        if self.waiting || data_busy || self.snap.is_none() {
+            // 重算（data_busy）期间弹窗开着：按 B 是取消弹窗，不是关整个工坊（审查报告 F10）
             if a.b && !self.waiting {
-                self.reqs.push(Req::Close);
+                if self.page == 6 && self.f.pending.is_some() {
+                    self.f.pending = None;
+                } else {
+                    self.reqs.push(Req::Close);
+                }
             }
             return;
+        }
+        if self.page == 6 {
+            return ui_mox_filter::handle(self, a);
         }
         if self.confirm {
             if (a.a || a.y) && self.confirm_ready() {
@@ -949,6 +1037,9 @@ impl Workshop {
 
     /// 滚动：（第一行, 一屏几行, 总行数），都按行算（格子一行 GRID_COLS 格）
     fn scroll_info(&self, sc: Scroll) -> (usize, usize, usize) {
+        if let Some(v) = ui_mox_filter::scroll_info(self, sc) {
+            return v;
+        }
         match sc {
             Scroll::Src => (self.top[0], LIST_VIS, self.src_view().len()),
             Scroll::Cell => (self.top[2] / GRID_COLS, GRID_VIS, self.cells_len().div_ceil(GRID_COLS)),
@@ -957,12 +1048,16 @@ impl Workshop {
             Scroll::KRow => self.codex_scroll(false),
             Scroll::KRel => self.codex_scroll(true),
             Scroll::Pick => (self.picker.as_ref().map_or(0, |p| p.top), filter::PICK_VIS, self.pick_rows().len()),
+            Scroll::FResult | Scroll::FCond | Scroll::FSort => unreachable!(),
         }
     }
 
     /// 鼠标翻列表：选中的行留在原地（翻出屏幕也不动），列表不再跟着它
     fn set_top(&mut self, sc: Scroll, top: usize) {
         self.follow = false;
+        if ui_mox_filter::set_top(self, sc, top) {
+            return;
+        }
         match sc {
             Scroll::Src => self.top[0] = top,
             Scroll::Cell => self.top[2] = top * GRID_COLS,
@@ -975,6 +1070,7 @@ impl Workshop {
                     p.top = top;
                 }
             }
+            Scroll::FResult | Scroll::FCond | Scroll::FSort => unreachable!(),
         }
     }
 
@@ -1034,14 +1130,17 @@ impl Workshop {
         let mut out = Act::default();
         let io = ui.io();
         let p = io.mouse_pos;
-        let (confirm, picker, menu) = (self.confirm, self.picker.is_some(), self.sort_menu.is_some());
+        // 筛选页的批量确认用 f.pending，也要像其它页的 self.confirm 一样挡住底层点击；
+        // 筛选页自己的排序菜单（f.sort_menu）同样按菜单模态处理，和原仓库排序菜单一个规矩
+        let confirm = self.confirm || (self.page == 6 && ui_mox_filter::confirm_pending(self));
+        let (picker, menu) = (self.picker.is_some(), self.sort_menu.is_some() || self.f.sort_menu_open());
         let allowed = |h: Hit| {
             if confirm {
                 matches!(h, Hit::Ok | Hit::Cancel)
             } else if picker {
                 matches!(h, Hit::PRow(_) | Hit::Area(Scroll::Pick) | Hit::Bar(Scroll::Pick) | Hit::Guide(_))
             } else if menu {
-                matches!(h, Hit::SortRow(_) | Hit::SortBtn | Hit::Guide(_))
+                matches!(h, Hit::SortRow(_) | Hit::SortBtn | Hit::Guide(_) | Hit::FSortRow(_) | Hit::FSortBtn)
             } else {
                 true
             }
@@ -1056,7 +1155,7 @@ impl Workshop {
         }
         // hudhook 处理原始输入时把竖向滚轮放在横向上（WM_MOUSEWHEEL 那路没问题），两个都看
         let wheel = if io.mouse_wheel != 0.0 { io.mouse_wheel } else { io.mouse_wheel_h };
-        if wheel != 0.0 && !self.confirm {
+        if wheel != 0.0 && !confirm {
             if let Some(sc) = hit.and_then(scroll_of) {
                 self.wheel(sc, if wheel > 0.0 { -1 } else { 1 });
             }
@@ -1074,12 +1173,20 @@ impl Workshop {
             self.sort_menu = None;
             return out;
         }
+        // 筛选页的排序菜单同理：菜单开着点菜单以外（会被 allowed 过滤成 None）只关菜单
+        if self.page == 6 && self.f.sort_menu_open() && hit.is_none() {
+            self.f.close_sort_menu();
+            return out;
+        }
         // 点空白处、滚动条不把列表拉回选中的行
         if !matches!(hit, None | Some(Hit::Area(_) | Hit::Bar(_))) {
             self.follow = true;
         }
         if !matches!(hit, None | Some(Hit::Area(_) | Hit::Bar(_) | Hit::Guide(_))) {
             self.head = false;
+        }
+        if self.page == 6 && ui_mox_filter::mouse(self, hit) {
+            return out;
         }
         let a = Act { a: true, ..Act::default() };
         match hit {
@@ -1088,7 +1195,7 @@ impl Workshop {
             Some(Hit::Ok) if self.page == 2 => self.overlimit_go(),
             Some(Hit::Ok) => self.apply(),
             Some(Hit::Cancel) => self.confirm = false,
-            _ if self.confirm => {}
+            _ if confirm => {}
             Some(Hit::Area(_)) => {}
             Some(Hit::Bar(sc)) => {
                 self.drag = Some(sc);
@@ -1168,6 +1275,7 @@ impl Workshop {
             }
             Hit::Tab(_) | Hit::WTab(_) | Hit::OTab(_) | Hit::KTab(_) => d.sprite("MENU_FL_Tab_Cursor", x + w / 2.0 - 42.0, y + hh / 2.0 - 36.0, 84.0, 72.0, 0.45),
             Hit::Page(_) | Hit::Guide(_) | Hit::Ok | Hit::Cancel | Hit::KfBtn | Hit::KfClear | Hit::QClear | Hit::SortBtn | Hit::SortOrd => d.rect(x, y, w, hh, GOLD, 0.16),
+            h if ui_mox_filter::is_button_hit(h) => d.rect(x, y, w, hh, GOLD, 0.16),
             _ => d.sprite("MENU_FL_Cursor_Wide", x - 8.0, y + 2.0, w + 16.0, hh - 4.0, 0.35),
         }
     }
@@ -1198,6 +1306,13 @@ impl Workshop {
         self.s = (screen[0] / 1920.0).min(screen[1] / 1080.0);
         self.o = [(screen[0] - 1920.0 * self.s) / 2.0, (screen[1] - 1080.0 * self.s) / 2.0];
         self.confirm_t = if self.confirm { self.confirm_t + ui.io().delta_time } else { 0.0 };
+        let mut clear_tip = false;
+        if let Some((_, _, t)) = &mut self.filter_tip {
+            *t -= ui.io().delta_time;
+            clear_tip = *t <= 0.0;
+        }
+        if clear_tip { self.filter_tip = None; }
+        ui_mox_filter::tick_confirm(self, ui.io().delta_time);
         self.refresh_views();
         let m = self.mouse(ui);
         self.handle(Act { b: act.b || m.b, ..act });
@@ -1221,7 +1336,10 @@ impl Workshop {
             d.rect(-2000.0, -2000.0, 6000.0, 6000.0, [0, 0, 0], 0.72);
             d.sprite_cover("MENU_BaseMain_01", screen, 0.96);
             self.draw_title(&mut d);
-            if self.page == 1 {
+            if self.page == 6 {
+                ui_mox_filter::draw(self, &mut d);
+                self.draw_guide(&mut d);
+            } else if self.page == 1 {
                 self.draw_reforge(&mut d);
                 self.draw_guide(&mut d);
                 if self.confirm {
@@ -1283,7 +1401,7 @@ impl Workshop {
             let mut x = 96.0 + tw + 30.0;
             d.glyph("KG_XboxSeries_L2", x, 60.0, 34.0);
             x += 46.0;
-            let names = [self.t("继承", "Inherit"), self.t("重铸", "Reforge"), self.t("超限", "Overlimit"), self.t("魇印", "Seals"), self.t("咒痕", "Cursemarks"), self.t("词条百科", "Codex")];
+            let names = [self.t("继承", "Inherit"), self.t("重铸", "Reforge"), self.t("超限", "Overlimit"), self.t("魇印", "Seals"), self.t("咒痕", "Cursemarks"), self.t("词条百科", "Codex"), self.t("筛选", "Filter")];
             for &i in self.pages() {
                 let name = names[i];
                 let w = d.width(name, 28.0);
@@ -1299,7 +1417,9 @@ impl Workshop {
         }
         if let Some(s) = self.snap.as_ref().filter(|_| self.page != 5) {
             // 右上角：这一页消耗的材料（继承 融锻之心、重铸 武器重铸石、超限 这一类的超限锻造石；魇印 魇火数、咒痕 反转了几道，0 不标红）
-            let (name, n, icon) = if self.page == 1 {
+            let (name, n, icon) = if self.page == 6 {
+                (self.t("结果", "Results"), ui_mox_filter::title_count(self), 0)
+            } else if self.page == 1 {
                 (self.t("武器重铸石", "Weapon Reforge Stone"), s.rstones, s.rstone_icon)
             } else if self.page == 4 {
                 (self.t("已反转", "Reversed"), s.curses.iter().filter(|c| c.rev && c.need > 0).count() as u32, s.shard_icons[1])
@@ -1317,7 +1437,10 @@ impl Workshop {
             d.icon(icon, 1840.0 - w - 58.0, 50.0, 50.0, 1.0);
             d.text_mid(1840.0 - w, 75.0, 26.0, if n > 0 || self.page >= 3 { TEXT } else { ERRC }, 1.0, &line);
         }
-        self.draw_search(d);
+        // 筛选页没有拼音搜索框；其它页照旧
+        if self.page != 6 {
+            self.draw_search(d);
+        }
     }
 
     // 左：部位页签 + 来源列表
@@ -1600,6 +1723,7 @@ impl Workshop {
             (5, 0) if !self.codex_has_related() => "",
             (5, 0) => self.t("相关词条", "Related"),
             (5, _) => self.t("查看", "View"),
+            (6, _) => self.t("确认", "Confirm"),
             (1..=4, 0) => self.t("选择", "Select"),
             (3, _) => self.t("刻上", "Engrave"),
             (1, _) => self.t("重铸", "Reforge"),
@@ -1627,6 +1751,7 @@ impl Workshop {
             3 => self.t("取下", "Remove"),
             4 => "",
             5 => self.t("类别", "Category"),
+            6 => self.t("重置", "Reset"),
             _ => self.t("部位", "Slot filter"),
         };
         if !x_label.is_empty() {
@@ -1676,6 +1801,9 @@ impl Workshop {
         }
         if let Some((ok, m)) = &self.msg {
             d.text_clip_mid(80.0, 1018.0, x - 120.0, 22.0, if *ok { OKC } else { ERRC }, 1.0, m);
+        }
+        if let Some((ok, m, _)) = &self.filter_tip {
+            d.text_clip(80.0, 980.0, x - 120.0, 20.0, if *ok { OKC } else { ERRC }, 1.0, m);
         }
     }
 
@@ -1738,7 +1866,7 @@ const HOVER_SECS: f32 = 0.1;
 /// 确认框弹出后这么久才收「确定」
 const CONFIRM_GUARD: f32 = 0.3;
 /// 工坊用到的键盘键：开窗口时还按着就等全松开才收键盘（lib.rs）
-pub const KB_KEYS: [Key; 17] = [
+pub const KB_KEYS: [Key; 21] = [
     Key::Escape,
     Key::Backspace,
     Key::Enter,
@@ -1749,6 +1877,10 @@ pub const KB_KEYS: [Key; 17] = [
     Key::DownArrow,
     Key::LeftArrow,
     Key::RightArrow,
+    Key::W,
+    Key::A,
+    Key::S,
+    Key::D,
     Key::PageUp,
     Key::PageDown,
     Key::Q,
@@ -1776,6 +1908,9 @@ fn near(view: &[usize], top: usize, vis: usize, m: usize, sel: usize) -> Vec<usi
 
 /// 这一项属于哪个能滚的列表
 fn scroll_of(h: Hit) -> Option<Scroll> {
+    if let Some(sc) = ui_mox_filter::scroll_of(h) {
+        return Some(sc);
+    }
     Some(match h {
         Hit::Area(s) | Hit::Bar(s) => s,
         Hit::Src(_) => Scroll::Src,

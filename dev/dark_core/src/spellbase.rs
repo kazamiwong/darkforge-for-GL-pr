@@ -10,10 +10,11 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use eldenring::cs::{AttackElementCorrectParam, CalcCorrectGraph, EquipParamWeapon, GameDataMan, ReinforceParamWeapon, SoloParamRepository};
+use eldenring::cs::{GameDataMan, SoloParamRepository};
 use fromsoftware_shared::FromStatic;
 
 use crate::log;
+use crate::spellbase_mox_filter;
 
 const EVERY: u32 = 6;
 /// 面板除以多少（用户 2026-11-06）
@@ -44,7 +45,7 @@ pub fn orb_factor() -> f32 {
 }
 
 /// 法术补正面板：100 + Σ 补正值 × 强化系数 × 曲线% ÷ 100；by = 这种伤害吃不吃这项属性；curve = 属性 → %
-fn panel(corr: [f32; 5], rate: [f32; 5], by: [bool; 5], stats: [u32; 5], curve: impl Fn(f32) -> f32) -> f32 {
+pub(super) fn panel(corr: [f32; 5], rate: [f32; 5], by: [bool; 5], stats: [u32; 5], curve: impl Fn(f32) -> f32) -> f32 {
     100.0 + (0..5).filter(|&k| by[k]).map(|k| corr[k] * rate[k] * curve(stats[k] as f32) / 100.0).sum::<f32>()
 }
 
@@ -54,34 +55,8 @@ fn orb_of(held: [Option<f32>; 2]) -> f32 {
 }
 
 /// 这把武器（带强化等级的编号）的法术补正面板；不是法器 = None
-fn catalyst_panel(repo: &SoloParamRepository, pid: i32, stats: [u32; 5]) -> Option<f32> {
-    if pid <= 0 {
-        return None;
-    }
-    let level = (pid % 100) as u32;
-    let w = repo.get::<EquipParamWeapon>(pid as u32 - level)?;
-    let (sorc, inc) = (w.enable_magic(), w.enable_miracle());
-    if !sorc && !inc {
-        return None;
-    }
-    let corr = [w.correct_strength(), w.correct_agility(), w.correct_magic(), w.correct_faith(), w.correct_luck()];
-    let rate = repo.get::<ReinforceParamWeapon>((w.reinforce_type_id() as i32 + level as i32) as u32).map_or([1.0; 5], |r| {
-        [r.correct_strength_rate(), r.correct_agility_rate(), r.correct_magic_rate(), r.correct_faith_rate(), r.correct_luck_rate()]
-    });
-    let ae = repo.get::<AttackElementCorrectParam>(w.attack_element_correct_id() as u32);
-    let of = |gid: u8, by: [bool; 5]| -> Option<f32> {
-        let g = repo.get::<CalcCorrectGraph>(gid as u32)?;
-        Some(panel(corr, rate, by, stats, |x| crate::gear::graph(g, x)))
-    };
-    let magic = ae.map_or([false; 5], |a| {
-        [a.is_strength_correct_by_magic(), a.is_dexterity_correct_by_magic(), a.is_magic_correct_by_magic(), a.is_faith_correct_by_magic(), a.is_luck_correct_by_magic()]
-    });
-    let dark = ae.map_or([false; 5], |a| {
-        [a.is_strength_correct_by_dark(), a.is_dexterity_correct_by_dark(), a.is_magic_correct_by_dark(), a.is_faith_correct_by_dark(), a.is_luck_correct_by_dark()]
-    });
-    let a = if sorc { of(w.correct_type_magic(), magic) } else { None };
-    let b = if inc { of(w.correct_type_dark(), dark) } else { None };
-    a.into_iter().chain(b).reduce(f32::max)
+pub(super) fn catalyst_panel(repo: &SoloParamRepository, pid: i32, stats: [u32; 5]) -> Option<f32> {
+    spellbase_mox_filter::spell_panel(repo, pid, stats, false)
 }
 
 pub fn tick() {

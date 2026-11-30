@@ -43,6 +43,7 @@ mod ashes;
 mod batch;
 mod deathloss;
 mod devgive;
+mod gear_mox_filter;
 mod gift;
 mod overlimit;
 mod valfx;
@@ -3473,25 +3474,10 @@ fn locked_keys(text: &str, who: &(i32, String)) -> HashSet<(usize, u32)> {
 /// 读取：dark_core（快照、回收）、dark_sell（出售）。dark_sell 只读不写，避免两个 DLL 同时写同一份文件。
 const DISCARD_FILE: &str = "discard_items.txt";
 
-/// 名单全文（没有这个文件就是空的）
-fn discard_text() -> String {
-    fs::read_to_string(data_dir().join(DISCARD_FILE)).unwrap_or_default()
-}
-
-/// 名单的一行（已按 TAB 切开）是不是这个角色的：格子、角色名都对上
-fn discard_ours(f: &[&str], who: &(i32, String)) -> bool {
-    f.len() >= 4 && f[0].trim_start_matches('\u{feff}').parse::<i32>().ok() == Some(who.0) && f[3] == who.1
-}
-
-/// 名单里这个角色的 base 编号
-fn discard_keys(text: &str, who: &(i32, String)) -> HashSet<u32> {
-    text.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
-            discard_ours(&f, who).then(|| f[2].parse::<u32>().ok()).flatten()
-        })
-        .collect()
-}
+fn discard_fields(l: &str) -> Option<(i32, u32, &str)> { gear_mox_filter::discard_fields(l) }
+fn discard_row(who: &(i32, String), base: u32) -> String { gear_mox_filter::discard_row(who, base) }
+fn discard_text() -> String { gear_mox_filter::discard_text() }
+fn discard_keys(text: &str, who: &(i32, String)) -> HashSet<u32> { gear_mox_filter::discard_keys(text, who) }
 
 /// 写名单（先写 .tmp 再换名：写到一半失败不会留下半个文件）；首行固定是说明
 fn discard_save(keep: &[String]) {
@@ -3517,15 +3503,15 @@ fn discard_toggle(who: &(i32, String), base: u32) -> bool {
         if l.trim().is_empty() || l.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = l.split('\t').collect();
-        if discard_ours(&f, who) && f[2].parse::<u32>().ok() == Some(base) {
+        let Some((slot, b, name)) = discard_fields(&l) else { keep.push(l); continue };
+        if slot == who.0 && name == who.1 && b == base {
             had = true;
             continue;
         }
         keep.push(l);
     }
     if !had {
-        keep.push(format!("{}\t0\t{base}\t{}", who.0, who.1));
+        keep.push(discard_row(who, base));
     }
     discard_save(&keep);
     !had
@@ -3541,8 +3527,8 @@ fn discard_remove(who: &(i32, String), bases: &[u32]) {
         if l.trim().is_empty() || l.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = l.split('\t').collect();
-        if discard_ours(&f, who) && f[2].parse::<u32>().ok().is_some_and(|b| bases.contains(&b)) {
+        let Some((slot, b, name)) = discard_fields(&l) else { keep.push(l); continue };
+        if slot == who.0 && name == who.1 && bases.contains(&b) {
             hit += 1;
             continue;
         }
@@ -3580,8 +3566,8 @@ fn discard_prune(pgd: &PlayerGameData, who: &(i32, String)) -> usize {
         if l.trim().is_empty() || l.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = l.split('\t').collect();
-        if discard_ours(&f, who) && f[2].parse::<u32>().ok().is_some_and(|b| !live.contains(&b)) {
+        let Some((slot, b, name)) = discard_fields(&l) else { keep.push(l); continue };
+        if slot == who.0 && name == who.1 && !live.contains(&b) {
             gone += 1;
             continue;
         }
@@ -3595,7 +3581,7 @@ fn discard_prune(pgd: &PlayerGameData, who: &(i32, String)) -> usize {
 
 /// 弃置 / 取消弃置一把生成武器（装备工坊「超限」页武器栏的第 4 个按钮，用户 2026-11-26）：
 /// 只写名单、不动游戏数据（规则上只影响一键出售和武器回收）。装备着的、锁定的不能弃置
-fn discard_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), k: u32) -> Result<[String; 2], [String; 2]> {
+fn discard_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), k: u32) -> Result<([String; 2], Vec<u32>, bool), [String; 2]> {
     let e = |zh: &str, en: &str| [zh.to_string(), en.to_string()];
     let Some(rec) = st.recs.get(&(0, k)) else {
         return Err(e("这不是你的生成武器", "this is not your generated armament"));
@@ -3625,11 +3611,32 @@ fn discard_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), k
     let now = discard_toggle(who, base);
     let names = [plain_name(d, rec, 0), plain_name(d, rec, 1)];
     log(&format!("弃置：武器 {k}（{}）{}（{base}）", names[0], if now { "已弃置" } else { "已取消弃置" }));
-    Ok(if now {
+    let msg = if now {
         [format!("「{}」已弃置", names[0]), format!("\"{}\" marked as discarded.", names[1])]
     } else {
         [format!("「{}」已取消弃置", names[0]), format!("\"{}\" is no longer marked as discarded.", names[1])]
-    })
+    };
+    Ok((msg, vec![k], now))
+}
+
+/// 背包里这把生成武器的 (格位, base, 参数行 id)：按配方序号找，穿着 / 不在背包里的也能拿到格位。
+fn weapon_slot_base(d: &Defs, st: &St, pgd: &PlayerGameData, k: u32) -> Option<(i32, u32, u32)> {
+    let rec = st.recs.get(&(0, k))?;
+    let base = rec_id(&d.items, rec);
+    let pid = pgd.equipment.equip_inventory_data.items_data.normal_entries().iter().enumerate().find_map(|(i, e)| {
+        let it = e.as_option()?;
+        (it.item_id.category() as u8 == INV_CAT[0] && it.quantity > 0 && it.item_id.param_id() / 10000 * 10000 == base)
+            .then_some((i as i32, it.item_id.param_id()))
+    })?;
+    Some((pid.0, base, pid.1))
+}
+
+pub(in crate::gear) fn discard_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), ids: &[u32], mark: bool) -> Result<([String; 2], Vec<u32>, bool), [String; 2]> {
+    gear_mox_filter::discard_set_apply(d, st, pgd, who, ids, mark)
+}
+
+pub(in crate::gear) fn lock_set_apply(d: &Defs, st: &St, pgd: &PlayerGameData, who: &(i32, String), ids: &[u32], mark: bool) -> Result<([String; 2], Vec<u32>, Vec<u32>), [String; 2]> {
+    gear_mox_filter::lock_set_apply(d, st, pgd, who, ids, mark)
 }
 
 /// 锁定名单变了以后要做的：(改回原价的 [(物品, 原价)], 改成 -1 的 [(物品, 现在的价)])。
@@ -6068,17 +6075,6 @@ mod tests {
         let t = "# 注释\n2\t0\t240010000\t褪色者\n2\t1\t30000500\t褪色者\n3\t0\t240020000\t褪色者\n2\t2\t20001\t别人\n";
         let k = locked_keys(t, &(2, "褪色者".into()));
         assert_eq!(k, HashSet::from([(0, 240010000), (1, 30000500)]));
-    }
-
-    #[test]
-    fn discard_keys_need_slot_and_name() {
-        // 同一格子换了角色（参数行是另一套装备）的、别的格子的、缺角色名的都不算这个角色的
-        let t = "# 格子\t类别\t编号\t角色名\r\n2\t0\t240010000\t褪色者\r\n2\t0\t240020000\t别人\n3\t0\t240030000\t褪色者\n2\t0\t240040000\n";
-        let me = (2, "褪色者".to_string());
-        assert_eq!(discard_keys(t, &me), HashSet::from([240010000]));
-        assert_eq!(discard_keys(t, &(2, "别人".into())), HashSet::from([240020000]));
-        assert!(discard_ours(&["\u{feff}2", "0", "1", "褪色者"], &me), "文件开头带 BOM 也认");
-        assert!(!discard_ours(&["2", "0", "1"], &me));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! 和 dark_core 的接口（它导出的 dr_ws_*，见 dark_core 的 gear\workshop.rs）：找函数、取快照 / 结果 / 重铸范围、解析
 use std::collections::{HashMap, HashSet};
 
+use crate::data_mox_filter;
+
 use hudhook::windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use hudhook::windows::core::s;
 
@@ -9,8 +11,10 @@ use hudhook::windows::core::s;
 /// 6 = 加「七咒」页（快照 cur）；7 = 「魇印」「七咒」各自从赐福「暗黑重铸」一项打开（dr_ws_state 第 1~2 位 = 入口）；
 /// 8 = 去掉提示 get(3)（改成原版闪烁提示，dark_core 的 notes.rs）；9 = 「超限」页防具词条升级（dr_ws_affix、快照 aup）；
 /// 12 = 快照只有索引，明细按需要来（dr_ws_want、get(3)）；13 = 索引带获得顺序和词条键，want 加 s（搜索文字）；
-/// 14 = 「超限」页武器栏的弃置按钮（dr_ws_discard，快照 w 行末尾多一列弃置 0|1）
-pub const API: u32 = 14;
+/// 14 = 「超限」页武器栏的弃置按钮（dr_ws_discard，快照 w 行末尾多一列弃置 0|1）；
+/// 15 = 本次本地筛选页功能（want 加 m 数值批处理、w 行末尾多一列背包格位、dr_ws_discard_set / dr_ws_lock(_set)、
+///      ms 行、wd / wl 增量等），本批次直到全部完成前不再升版本号
+pub const API: u32 = 15;
 
 #[derive(Clone, Copy)]
 pub struct Api {
@@ -24,6 +28,9 @@ pub struct Api {
     seal: unsafe extern "C" fn(u32, i32),
     affix: unsafe extern "C" fn(u32, u32),
     discard: unsafe extern "C" fn(u32),
+    discard_set: unsafe extern "C" fn(*const u32, usize, u32),
+    lock: unsafe extern "C" fn(u32, u32),
+    lock_set: unsafe extern "C" fn(*const u32, usize, u32),
     get: unsafe extern "C" fn(u32, *mut u8, usize) -> i64,
     want: unsafe extern "C" fn(*const u8, usize),
 }
@@ -44,6 +51,9 @@ impl Api {
                 seal: std::mem::transmute(GetProcAddress(m, s!("dr_ws_seal"))?),
                 affix: std::mem::transmute(GetProcAddress(m, s!("dr_ws_affix"))?),
                 discard: std::mem::transmute(GetProcAddress(m, s!("dr_ws_discard"))?),
+                discard_set: std::mem::transmute(GetProcAddress(m, s!("dr_ws_discard_set"))?),
+                lock: std::mem::transmute(GetProcAddress(m, s!("dr_ws_lock"))?),
+                lock_set: std::mem::transmute(GetProcAddress(m, s!("dr_ws_lock_set"))?),
                 get: std::mem::transmute(GetProcAddress(m, s!("dr_ws_get"))?),
                 want: std::mem::transmute(GetProcAddress(m, s!("dr_ws_want"))?),
             })
@@ -53,7 +63,7 @@ impl Api {
     /// 找不到时说明缺了什么（日志用）
     pub fn missing() -> String {
         let Ok(m) = (unsafe { GetModuleHandleA(s!("dark_core.dll")) }) else { return "dark_core.dll 没加载".into() };
-        let names = [s!("dr_ws_state"), s!("dr_ws_close"), s!("dr_ws_refresh"), s!("dr_ws_apply"), s!("dr_ws_reforge"), s!("dr_ws_preview"), s!("dr_ws_overlimit"), s!("dr_ws_seal"), s!("dr_ws_affix"), s!("dr_ws_discard"), s!("dr_ws_get"), s!("dr_ws_want")];
+        let names = [s!("dr_ws_state"), s!("dr_ws_close"), s!("dr_ws_refresh"), s!("dr_ws_apply"), s!("dr_ws_reforge"), s!("dr_ws_preview"), s!("dr_ws_overlimit"), s!("dr_ws_seal"), s!("dr_ws_affix"), s!("dr_ws_discard"), s!("dr_ws_discard_set"), s!("dr_ws_lock"), s!("dr_ws_lock_set"), s!("dr_ws_get"), s!("dr_ws_want")];
         let miss: Vec<String> = names
             .iter()
             .filter(|n| unsafe { GetProcAddress(m, **n) }.is_none())
@@ -100,6 +110,21 @@ impl Api {
     /// 弃置 / 取消弃置一把生成武器（配方序号）
     pub fn discard(&self, k: u32) {
         unsafe { (self.discard)(k) }
+    }
+
+    /// 批量弃置 / 取消弃置（配方序号）
+    pub fn discard_set(&self, ids: &[u32], mark: bool) {
+        unsafe { (self.discard_set)(ids.as_ptr(), ids.len(), mark as u32) }
+    }
+
+    /// 锁定 / 取消锁定一把生成武器（配方序号）
+    pub fn lock(&self, k: u32, mark: bool) {
+        unsafe { (self.lock)(k, mark as u32) }
+    }
+
+    /// 批量锁定 / 取消锁定（配方序号）
+    pub fn lock_set(&self, ids: &[u32], mark: bool) {
+        unsafe { (self.lock_set)(ids.as_ptr(), ids.len(), mark as u32) }
     }
 
     /// 魇印：把第 fam 种刻进第 slot 位（None = 取下）
@@ -174,6 +199,8 @@ pub struct Opt {
 #[derive(Debug, Clone, Default)]
 pub struct Wpn {
     pub idx: u32,
+    /// 背包格序号（锁定操作要用）
+    pub slot: i32,
     pub rar: usize,
     pub icon: u16,
     pub worn: bool,
@@ -186,6 +213,8 @@ pub struct Wpn {
     /// 物理、魔力、火、雷、圣：（基础, 加成）
     pub atk: [(i32, i32); 5],
     pub crit: i32,
+    /// 法术强度（法杖 / 圣印记 / 卡利亚魔法剑，其它武器为 0）
+    pub spell: f32,
     pub guard: [f32; 5],
     pub boost: i32,
     /// 补正（当前强化等级，0 = 没有）、能力需求：力 灵 智 信 感
@@ -199,6 +228,8 @@ pub struct Wpn {
     pub need: u32,
     /// 超限：有补正的每项（现在, 中位, 原上限, 超限上限, 每颗），都换算成面板上的数
     pub ocap: [Option<[f32; 5]>; 5],
+    /// 这把武器自己的超限上限相对原上限的百分比（数值批的 wop 行，超限页右侧显示的那个数），没有时 None
+    pub opct: Option<f32>,
     /// 明细来了没有（没来时只有索引：序号、稀有度、装备着、锁定、wepType）、有超限数据（超限页列得出来）
     pub loaded: bool,
     pub ovl_able: bool,
@@ -263,7 +294,54 @@ pub struct Aup {
     pub text: String,
 }
 
-#[derive(Debug, Default)]
+/// 筛选页的一把武器数值：当前一套 + 预览（+5 满超限）一套。
+#[derive(Debug, Clone, Default)]
+pub struct Metrics {
+    pub slot: i32,
+    pub level: u32,
+    /// 物理、魔力、火、雷、圣：基础、加成
+    pub base: [f32; 5],
+    pub bonus: [f32; 5],
+    pub crit: i32,
+    pub guard: [f32; 5],
+    pub boost: i32,
+    pub weight: f32,
+    /// 五项补正的超限上限（面板数值）
+    pub cap: [f32; 5],
+    pub p_base: [f32; 5],
+    pub p_bonus: [f32; 5],
+    pub p_crit: i32,
+    pub p_guard: [f32; 5],
+    pub p_boost: i32,
+    pub p_weight: f32,
+    pub p_cap: [f32; 5],
+    /// 法术强度：当前 / 预览（法杖、圣印记、卡利亚魔法剑）
+    pub spell: f32,
+    pub p_spell: f32,
+    pub assault: bool,
+    /// 异常的位掩码：0 出血 1 中毒 2 腐败 3 冻伤 4 睡眠 5 死亡 6 发狂
+    pub status: u8,
+    /// 面板「附加效果」里异常名称后面的数值，顺序同 status 位；筛选页「异常累计值」排序用
+    pub status_vals: [f32; 7],
+    /// 按槽位顺序取到的第一个异常序号（0 = 没有）；筛选页「异常类别」排序用
+    pub status_first: usize,
+    /// 常驻效果（法杖 / 圣印记流派）的名字
+    pub res: Vec<String>,
+}
+
+impl Metrics {
+    pub fn atk(&self, e: usize, preview: bool) -> (f32, f32) {
+        if preview { (self.p_base[e], self.p_bonus[e]) } else { (self.base[e], self.bonus[e]) }
+    }
+    pub fn cap_at(&self, i: usize, preview: bool) -> f32 {
+        if preview { self.p_cap[i] } else { self.cap[i] }
+    }
+    pub fn level_at(&self, preview: bool, rmax: u32) -> u32 {
+        if preview { rmax.max(5) } else { self.level }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct Snap {
     pub lang: usize,
     /// 背包里的融锻之心（继承消耗的道具）和它的图标
@@ -279,6 +357,11 @@ pub struct Snap {
     /// 关键词搜索用的文字（小写）：(0 防具 / 1 武器, 序号) → 文字；发完了 search_done
     pub search: HashMap<(u8, u32), String>,
     pub search_done: bool,
+    /// 筛选页数值（按配方序号），mdone 之后才算齐
+    pub metrics: HashMap<u32, Metrics>,
+    pub metrics_done: bool,
+    /// mst 行数：诊断包日志用，只统计解析到的行数
+    pub mst_rows: usize,
     /// 全部生成防具（背包里的顺序）
     pub pieces: Vec<Piece>,
     ppos: HashMap<u32, usize>,
@@ -296,7 +379,7 @@ pub struct Snap {
     /// (来源, 第 k 条) → 提取成护符：能不能、护符图标、护符名字 / 原因
     pub tal: HashMap<(u32, usize), Tal>,
     pub weapons: Vec<Wpn>,
-    wpos: HashMap<u32, usize>,
+    pub(super) wpos: HashMap<u32, usize>,
     /// 超限锻造石（武器, 防具）和图标；各件生成防具的超限数据（按配方序号）
     pub ostones: [u32; 2],
     pub ostone_icon: [u16; 2],
@@ -359,6 +442,35 @@ impl Prev {
 
 fn unesc(s: &str) -> String {
     s.replace("\\n", "\n")
+}
+
+/// m 行 res 列（流派名）专用的完整还原：core 侧 esc 转义了 \\ \t \n \r 四种，这里对应还原。
+/// 搜索文字那路的 unesc 只还原 \n（生成约定不同），不共用（审查报告 F8）。
+fn unesc_res(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(x) => {
+                    out.push('\\');
+                    out.push(x);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn csv_f32(s: &str) -> [f32; 5] {
+    std::array::from_fn(|i| s.split(',').nth(i).and_then(|x| x.parse().ok()).unwrap_or(0.0))
 }
 
 /// 武器类别（重铸页的页签）：1 近战、2 弓弩和法器、3 盾
@@ -436,6 +548,9 @@ impl Snap {
             let icon = |i: usize| n(i).clamp(0, u16::MAX as i64) as u16;
             let wpn = |d: &Snap| -> Option<usize> { d.wpos.get(&(n(1) as u32)).copied() };
             let keys = |i: usize| -> Vec<String> { f.get(i).filter(|x| **x != "-").map(|x| x.split(',').map(String::from).collect()).unwrap_or_default() };
+            if data_mox_filter::merge_line(d, &f) {
+                continue;
+            }
             match f[0] {
                 "lang" => d.lang = n(1).clamp(0, 1) as usize,
                 "stones" => d.stones = n(1).max(0) as u32,
@@ -465,8 +580,51 @@ impl Snap {
                 "w" if f.len() >= 9 => {
                     d.lazy = true;
                     d.wpos.insert(n(1) as u32, d.weapons.len());
-                    d.weapons.push(Wpn { idx: n(1) as u32, rar: n(2).clamp(0, 3) as usize, worn: n(3) == 1, locked: n(4) == 1, wtype: n(5).clamp(0, u16::MAX as i64) as u16, ovl_able: n(6) == 1, sort: n(7).max(0) as u32, spec: keys(8).pop().unwrap_or_default(), discard: f.get(9).is_some_and(|x| *x == "1"), ..Wpn::default() });
+                    d.weapons.push(Wpn { idx: n(1) as u32, slot: n(10) as i32, rar: n(2).clamp(0, 3) as usize, worn: n(3) == 1, locked: n(4) == 1, wtype: n(5).clamp(0, u16::MAX as i64) as u16, ovl_able: n(6) == 1, sort: n(7).max(0) as u32, spec: keys(8).pop().unwrap_or_default(), discard: f.get(9).is_some_and(|x| *x == "1"), ..Wpn::default() });
                 }
+                "m" if f.len() >= 21 => {
+                    d.metrics.insert(n(1) as u32, Metrics {
+                        slot: n(2) as i32,
+                        level: n(3).max(0) as u32,
+                        base: csv_f32(&s(4)),
+                        bonus: csv_f32(&s(5)),
+                        crit: n(6) as i32,
+                        guard: csv_f32(&s(7)),
+                        boost: n(8) as i32,
+                        weight: fl(9),
+                        cap: csv_f32(&s(10)),
+                        p_base: csv_f32(&s(11)),
+                        p_bonus: csv_f32(&s(12)),
+                        p_crit: n(13) as i32,
+                        p_guard: csv_f32(&s(14)),
+                        p_boost: n(15) as i32,
+                        p_weight: fl(16),
+                        p_cap: csv_f32(&s(17)),
+                        spell: 0.0,
+                        p_spell: 0.0,
+                        assault: n(18) != 0,
+                        status: n(19).clamp(0, 127) as u8,
+                        status_vals: [0.0; 7],
+                        status_first: 0,
+                        res: f.get(20).map(|x| unesc_res(x)).unwrap_or_default().split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
+                    });
+                }
+                "ms" if f.len() >= 4 => {
+                    if let Some(m) = d.metrics.get_mut(&(n(1) as u32)) {
+                        m.spell = fl(2);
+                        m.p_spell = fl(3);
+                    }
+                }
+                "mst" if f.len() >= 4 => {
+                    // 诊断日志用：统计实际解析到的 mst 行数。
+                    d.mst_rows += 1;
+                    if let Some(m) = d.metrics.get_mut(&(n(1) as u32)) {
+                        let vals = s(2);
+                        m.status_vals = std::array::from_fn(|i| vals.split(',').nth(i).and_then(|x| x.parse().ok()).unwrap_or(0.0));
+                        m.status_first = n(3).clamp(0, 7) as usize;
+                    }
+                }
+                "mdone" => d.metrics_done = true,
                 "sa" if f.len() >= 3 => _ = d.search.insert((0, n(1) as u32), s(2).to_lowercase()),
                 "sw" if f.len() >= 3 => _ = d.search.insert((1, n(1) as u32), s(2).to_lowercase()),
                 "sdone" => d.search_done = true,
@@ -580,6 +738,11 @@ impl Snap {
                         d.weapons[i].ocap[k] = Some(std::array::from_fn(|j| fl(3 + j)));
                     }
                 }
+                "wop" if f.len() >= 3 => {
+                    if let Some(i) = wpn(d) {
+                        d.weapons[i].opct = Some(fl(2));
+                    }
+                }
                 "aovl" if f.len() >= 9 => {
                     let a = d.aovl.entry(n(1) as u32).or_default();
                     (a.m, a.med, a.hi, a.cap, a.step) = (fl(2), fl(3), fl(4), fl(5), fl(6));
@@ -647,4 +810,14 @@ mod tests {
         let s = Snap::parse("w\t1\t3\t0\t0\t0\t1\t5\t-\n");
         assert!(!s.weapons[0].discard);
     }
+
+    #[test]
+    fn metric_status_values_are_parsed() {
+        let s = Snap::parse("m\t7\t12\t0\t0,0,0,0,0\t0,0,0,0,0\t0\t0,0,0,0,0\t0\t0.0\t0,0,0,0,0\t0,0,0,0,0\t0\t0,0,0,0,0\t0\t0\t0.0\t0,0,0,0,0\t0\t0\t\nms\t7\t0.0\t0.0\nmst\t7\t50.0,0.0,0.0,0.0,0.0,0.0,0.0\t1\nmdone\n");
+        let m = &s.metrics[&7];
+        assert_eq!(m.status_vals[0], 50.0);
+        assert_eq!(m.status_first, 1);
+        assert_eq!(s.mst_rows, 1);
+    }
+
 }

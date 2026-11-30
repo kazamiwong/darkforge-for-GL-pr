@@ -72,6 +72,7 @@ mod slotdiag;
 mod slotfx;
 mod sound;
 mod spellbase;
+mod spellbase_mox_filter;
 mod msghook;
 mod who;
 

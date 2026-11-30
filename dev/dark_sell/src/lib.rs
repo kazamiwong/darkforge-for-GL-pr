@@ -35,6 +35,8 @@
 //! 认 eldenring.exe 2.7.1.0（1.17.1）和 2.7.2.0（1.17.2）（地址表在 ../vendor 的 fromsoftware-rs 副本里）；
 //! 别的版本什么都不做，只在 dark_sell.log 里记一行。
 
+mod lib_mox_filter;
+
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -409,13 +411,7 @@ fn discard_keys(pgd: &PlayerGameData) -> HashSet<u32> {
 
 /// 名单全文里这个角色（格子 + 角色名）的 base；一行「格子<TAB>0<TAB>base<TAB>角色名」，说明行（#）、缺列的不算
 fn discard_parse(text: &str, slot: i32, name: &str) -> HashSet<u32> {
-    text.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
-            let ours = f.len() >= 4 && f[0].trim_start_matches('\u{feff}').parse::<i32>().ok() == Some(slot) && f[3] == name;
-            ours.then(|| f[2].parse::<u32>().ok()).flatten()
-        })
-        .collect()
+    lib_mox_filter::discard_parse(text, slot, name)
 }
 
 /// 物品编号（含类别位、含强化等级）→ 生成武器的 base

@@ -29,6 +29,8 @@
 //!   ostones <武器石> <防具石> / ostone_icon <武器石图标> <防具石图标>
 //!   wovl <序号> <超限过 0|1> <到上限还要几颗>                         每把生成武器（重铸页也用：超限过的不能重铸）
 //!   wocap <序号> <属性 0..4> <现在> <中位> <原上限> <超限上限> <每颗>      有补正的每项，按当前强化等级和法器倍率换算成面板上的数
+//!   wop <序号> <超限百分比>                                          每把武器的超限上限相对原上限（超限页右侧显示的那个数，不带 %）
+//!   mst <序号> <出血,中毒,腐败,冻伤,睡眠,死亡,发狂> <首个异常序号 0..7>  筛选页「异常累计值 / 异常类别」排序用；7 个数值合成一列逗号分隔，没有写 0
 //!   aovl <序号> <现在倍率> <中位> <原上限> <超限上限> <每颗> <到上限还要几颗> <超过原上限 0|1>   每件生成防具（tgt 行那些）
 //!   aup <序号> <第 i 条> <能 1|0> <升到的稀有度> <要几颗防具石> <升级后的说明 / 不能的原因>   防具词条升级（用户 2026-11-04，dr_ws_affix）
 //!   acut <序号> <八种减伤：无属性 斩 打 突 魔 火 雷 圣>                本体原版的减伤比例（0.15 = 15%），界面 × 倍率（最多 90%）
@@ -49,18 +51,22 @@
 //! 上面那些明细行（tgt aff aup aovl acut tal / wpn watk … wfx / opt nopt）界面用 dr_ws_want 要看得见的行 ± 余量，游戏线程算好攒在 dr_ws_get(3)，取走就清空。
 //! 要的格式一行一种：a <防具序号,…> / w <武器序号,…> / o <来源> <第 k 条> <目标序号,…> / s（关键词搜索用的文字，第一次搜索时才要）
 //! 搜索文字分几帧算完（SEARCH_PER_TICK），一样从 get(3) 取：sa <防具序号> <文字> / sw <武器序号> <文字>，全部发完一行 sdone。文字里 \x01 前是名字、后是说明（拼音首字母只认名字）
+//! 筛选页弃置只改标记、不改数值，从 get(3) 取增量：wd <武器序号> <弃置 0|1> / wl <武器序号> <锁定 0|1>。界面改完这几个标记就行，不用重新生成快照、更不用重算 m 行
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 
-/// 接口版本（dr_ws_state 的高 16 位，界面对不上就不用）：2 = 快照带图标（2026-10-31 界面照原版商店重做）；3 = 加「重铸」页；
-/// 4 = 加「超限」页（dr_ws_overlimit、快照 ostones / wovl / wocap / aovl / acut）；5 = 加「魇印」页（dr_ws_seal、快照 nm*、提示 dr_ws_get(3)）；
-/// 6 = 加「七咒」页（快照 cur）；7 = 「魇印」「七咒」各自从赐福打开（dr_ws_state 第 1~2 位 = 入口）；
-/// 8 = 去掉提示 dr_ws_get(3)（改成原版闪烁提示，notes.rs）；9 = 「超限」页防具词条升级（dr_ws_affix、快照 aup）；
-/// 12 = 快照只有索引，明细按需要来（dr_ws_want、dr_ws_get(3)）；13 = 索引带获得顺序和词条键，want 加 s（搜索文字）；
-/// 14 = 「超限」页武器栏的弃置按钮（dr_ws_discard，快照 w 行末尾多一列弃置 0|1）
-const API: u32 = 14;
+#[path = "workshop_mox_filter.rs"]
+mod workshop_mox_filter;
+
+// 接口版本（dr_ws_state 的高 16 位，界面对不上就不用）：2 = 快照带图标；3 = 重铸；4 = 超限；5 = 魇印；
+// 6 = 七咒；7 = 各自入口；8 = 去掉提示；9 = 防具词条升级；12 = 按需明细；13 = 搜索文字；
+// 14 = 弃置按钮；
+// 15 = 本次本地筛选页功能（want 加 m 数值批处理、w 行末尾多一列背包格位、dr_ws_discard_set / dr_ws_lock(_set)、
+//      ms 行、wd / wl 增量等），本批次直到全部完成前不再升版本号；
+/// 对外接口版本。dark_ui 的 `data.rs` 里 `API` 必须和这个值一致；本地拆出的workshop_mox_filter.rs文件从这里取，不各写一份数值。
+pub(super) const API: u32 = 15;
 /// 搜索用的文字一帧算几件（第一次搜索时才算，分几帧算完不卡）
 const SEARCH_PER_TICK: usize = 32;
 /// 重铸范围预览抽几次
@@ -92,6 +98,12 @@ struct Ws {
     seal: Option<(usize, Option<usize>)>,
     /// 弃置请求：武器的配方序号（有就切换，见 gear.rs 的 discard_apply）
     discard: Option<u32>,
+    /// 批量弃置请求：(配方序号, 标成 1 / 取消 0)
+    discard_set: Option<(Vec<u32>, bool)>,
+    /// 锁定请求：(配方序号, 锁上 1 / 解锁 0)；dark_core 转发给 dark_lock 的导出
+    lock: Option<(u32, bool)>,
+    /// 批量锁定请求：(配方序号, 锁上 1 / 取消 0)
+    lock_set: Option<(Vec<u32>, bool)>,
     result: (u32, String),
     /// 要算重铸范围的武器、算好的 (版本, 文字)
     want_preview: Option<u32>,
@@ -101,6 +113,10 @@ struct Ws {
     patch: (u32, String),
     /// 搜索文字算到第几件（防具在前，再接武器），None = 没在算
     search_pos: Option<usize>,
+    /// 筛选页数值算到第几把武器，None = 没在算
+    metric_pos: Option<usize>,
+    /// 筛选页数值开始算的时间（日志用）
+    metric_start: Option<Instant>,
     /// 这次快照的防具 / 武器索引（算明细时按它取，不用再扫背包、读锁定文件）
     armor: Vec<IhArmor>,
     weapons: Vec<WRow>,
@@ -162,6 +178,34 @@ pub extern "C" fn dr_ws_affix(k: u32, i: u32) {
 #[unsafe(no_mangle)]
 pub extern "C" fn dr_ws_discard(k: u32) {
     with(|w| w.discard = Some(k))
+}
+
+/// 批量弃置 / 取消弃置：k = 配方序号数组，mark != 0 = 弃置
+///
+/// # Safety
+/// p 要能读 len 个 u32
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dr_ws_discard_set(p: *const u32, len: usize, mark: u32) {
+    if p.is_null() { return; }
+    let ids = unsafe { std::slice::from_raw_parts(p, len.min(4096)) }.to_vec();
+    with(|w| w.discard_set = Some((ids, mark != 0)))
+}
+
+/// 锁定 / 取消锁定一把生成武器：k = 配方序号（快照 w 行的第一个数），mark != 0 = 锁上
+#[unsafe(no_mangle)]
+pub extern "C" fn dr_ws_lock(k: u32, mark: u32) {
+    with(|w| w.lock = Some((k, mark != 0)))
+}
+
+/// 批量锁定 / 取消锁定：k = 配方序号数组，mark != 0 = 锁上
+///
+/// # Safety
+/// p 要能读 len 个 u32
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dr_ws_lock_set(p: *const u32, len: usize, mark: u32) {
+    if p.is_null() { return; }
+    let ids = unsafe { std::slice::from_raw_parts(p, len.min(4096)) }.to_vec();
+    with(|w| w.lock_set = Some((ids, mark != 0)))
 }
 
 /// 刻印请求：slot = 刻印位，fam = 第几种（< 0 = 取下）
@@ -241,12 +285,16 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
                     w.want.clear();
                     w.patch.1.clear();
                     w.search_pos = None;
+                    w.metric_pos = None; w.metric_start = None;
                     w.req = None;
                     w.reforge = None;
                     w.ovl = None;
                     w.aup = None;
                     w.seal = None;
                     w.discard = None;
+                    w.discard_set = None;
+                    w.lock = None;
+                    w.lock_set = None;
                 });
                 flag_set(ih.ack, true);
                 log(&format!("{}：打开", NAMES[want]));
@@ -264,19 +312,26 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
             w.want.clear();
             w.patch.1.clear();
             w.search_pos = None;
+            w.metric_pos = None; w.metric_start = None;
             w.req = None;
             w.reforge = None;
             w.ovl = None;
             w.aup = None;
             w.seal = None;
             w.discard = None;
+            w.discard_set = None;
+            w.lock = None;
+            w.lock_set = None;
         });
         flag_set(opens[mode], false);
         flag_set(ih.ack, false);
         log(&format!("{}：关闭{}", NAMES[mode], if close { "" } else if !alive { "（界面 3 秒没来问）" } else { "（菜单那边关了）" }));
         return;
     }
-    let (req, reforge, ovl, aup, seal, disc) = with(|w| (w.req.take(), w.reforge.take(), w.ovl.take(), w.aup.take(), w.seal.take(), w.discard.take()));
+    let (req, reforge, ovl, aup, seal, disc, disc_set, lock, lock_set) = with(|w| (
+        w.req.take(), w.reforge.take(), w.ovl.take(), w.aup.take(), w.seal.take(), w.discard.take(),
+        w.discard_set.take(), w.lock.take(), w.lock_set.take(),
+    ));
     if let Some((slot, fam)) = seal {
         // 刻印不改装备，不要求坐在赐福点
         let res = crate::nightmare::set_slot(slot, fam);
@@ -307,9 +362,13 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
             ])
         });
         let lang = ui_lang();
-        let text = match &res {
-            Ok(m) => format!("ok\t{}", m[lang]),
-            Err(m) => format!("err\t{}", m[lang]),
+        let (text, patch) = match &res {
+            Ok((m, ids, now)) => {
+                let mut p = String::new();
+                for k in ids { p.push_str(&format!("wd\t{k}\t{}\n", *now as u8)); }
+                (format!("ok\t{}", m[lang]), p)
+            }
+            Err(m) => (format!("err\t{}", m[lang]), String::new()),
         };
         if res.is_ok() {
             crate::clash::workshop_sound();
@@ -317,7 +376,56 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
         log(&format!("装备工坊：{}", text.replace('\t', " ")));
         with(|w| {
             w.result = (w.result.0 + 1, text);
-            w.want_snap = true;
+            if !patch.is_empty() {
+                w.patch.0 = w.patch.0.wrapping_add(1);
+                w.patch.1.push_str(&patch);
+            }
+        });
+    }
+    if let Some((ids, mark)) = disc_set {
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !at_grace() {
+                Err(["人物不在赐福点".to_string(), "You are not resting at a site of grace.".to_string()])
+            } else {
+                discard_set_apply(d, st, pgd, who, &ids, mark)
+            }
+        }));
+        let res = run.unwrap_or_else(|_| Err([
+            "出错了，这次没有做完。关掉再打开看看".to_string(),
+            "Something went wrong and this was not finished. Reopen to see the current state.".to_string(),
+        ]));
+        let lang = ui_lang();
+        let (text, patch) = match &res {
+            Ok((m, ids, now)) => (format!("ok\t{}", m[lang]), workshop_mox_filter::patch_discard(ids, *now)),
+            Err(m) => (format!("err\t{}", m[lang]), String::new()),
+        };
+        log(&format!("装备工坊：{}", text.replace('\t', " ")));
+        with(|w| {
+            w.result = (w.result.0 + 1, text);
+            if !patch.is_empty() {
+                w.patch.0 = w.patch.0.wrapping_add(1);
+                w.patch.1.push_str(&patch);
+            }
+        });
+    }
+    for (ids, mark) in lock_set.into_iter().map(|v| v).chain(lock.into_iter().map(|(k, m)| (vec![k], m))) {
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lock_set_apply(d, st, pgd, who, &ids, mark)));
+        let res = run.unwrap_or_else(|_| Err([
+            "出错了，锁定名单可能没改全".to_string(),
+            "Something went wrong; the lock list may be incomplete.".to_string(),
+        ]));
+        let lang = ui_lang();
+        let (text, patch) = match &res {
+            Ok((m, ids, discard_ids)) => (format!("ok\t{}", m[lang]), workshop_mox_filter::patch_lock(ids, discard_ids, mark)),
+            Err(m) => (format!("err\t{}", m[lang]), String::new()),
+        };
+        log(&format!("装备工坊：{}", text.replace('\t', " ")));
+        with(|w| {
+            w.result = (w.result.0 + 1, text);
+            if !patch.is_empty() {
+                w.patch.0 = w.patch.0.wrapping_add(1);
+                w.patch.1.push_str(&patch);
+            }
         });
     }
     if req.is_some() || reforge.is_some() || ovl.is_some() || aup.is_some() {
@@ -383,6 +491,7 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
             w.want.clear();
             w.patch.1.clear();
             w.search_pos = None;
+            w.metric_pos = None; w.metric_start = None;
         });
     }
     let want = with(|w| std::mem::take(&mut w.want));
@@ -405,6 +514,23 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
             w.patch.1.push_str(&s);
         });
     }
+    if let Some(pos) = with(|w| w.metric_pos) {
+        let (armor, weapons) = with(|w| (std::mem::take(&mut w.armor), std::mem::take(&mut w.weapons)));
+        let count = weapons.len();
+        let t0 = Instant::now();
+        let (s, next) = metric_lines(d, st, pgd, &weapons, pos, t0);
+        with(|w| {
+            (w.armor, w.weapons) = (armor, weapons);
+            w.metric_pos = next;
+            w.patch.0 = w.patch.0.wrapping_add(1);
+            w.patch.1.push_str(&s);
+        });
+        if next.is_none() {
+            if let Some(start) = with(|w| w.metric_start.take()) {
+                log(&format!("筛选：算完 {count} 把武器数值，耗时 {:.0} 毫秒", start.elapsed().as_secs_f64() * 1000.0));
+            }
+        }
+    }
     if let Some(k) = with(|w| w.want_preview.take()) {
         let s = reforge_preview(d, st, pgd, k);
         with(|w| w.preview = (w.preview.0 + 1, s));
@@ -416,6 +542,8 @@ pub(super) fn tick(d: &Defs, st: &mut St, pgd: &mut PlayerGameData, who: &(i32, 
 struct WRow {
     k: u32,
     pid: u32,
+    /// 背包格序号（锁定名单的键要它）
+    slot: i32,
     rar: usize,
     worn: bool,
     locked: bool,
@@ -449,7 +577,7 @@ fn weapon_index(d: &Defs, st: &St, pgd: &PlayerGameData, repo: &Option<&mut Solo
             Recipe::W { spec, .. } => d.lib.wspec.iter().find(|x| x.sp == *spec).map_or("-".to_string(), |x| x.key.clone()),
             _ => "-".to_string(),
         };
-        out.push(WRow { k, pid, rar, worn: eq_idx.contains(&(key_cap + slot as u32)), locked: locked.contains(&(0, pid / 100 * 100)), discard: disc.contains(&base), wtype: w.wep_type() as u16, ovl, sort, spec });
+        out.push(WRow { k, pid, slot: slot as i32, rar, worn: eq_idx.contains(&(key_cap + slot as u32)), locked: locked.contains(&(0, pid / 100 * 100)), discard: disc.contains(&base), wtype: w.wep_type() as u16, ovl, sort, spec });
     }
     out
 }
@@ -847,7 +975,7 @@ fn snapshot(d: &Defs, st: &St, pgd: &PlayerGameData, mode: u32) -> (String, Vec<
         out.push_str(&format!("pst\t{}\n", stats.map(|s| s.to_string()).join("\t")));
         weapons = weapon_index(d, st, pgd, &repo);
         for r in &weapons {
-            out.push_str(&format!("w\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", r.k, r.rar, r.worn as u8, r.locked as u8, r.wtype, r.ovl as u8, r.sort, r.spec, r.discard as u8));
+            out.push_str(&format!("w\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", r.k, r.rar, r.worn as u8, r.locked as u8, r.wtype, r.ovl as u8, r.sort, r.spec, r.discard as u8, r.slot));
         }
         armor = ih_armor(d, st, pgd);
         armor.retain(|a| st.recs.contains_key(&(1, a.idx)));
@@ -881,6 +1009,7 @@ enum Want {
     W(Vec<u32>),
     O(u32, usize, Vec<u32>),
     S,
+    M,
 }
 
 fn parse_want(text: &str) -> Vec<Want> {
@@ -891,6 +1020,7 @@ fn parse_want(text: &str) -> Vec<Want> {
             ["w", v] => Some(Want::W(ids(v))),
             ["o", s, k, v] => Some(Want::O(s.parse().ok()?, k.parse().ok()?, ids(v))),
             ["s"] => Some(Want::S),
+            ["m"] => Some(Want::M),
             _ => None,
         })
         .collect()
@@ -976,6 +1106,76 @@ fn option_lines(d: &Defs, st: &St, lang: usize, src_idx: u32, k: usize, tgts: &[
     }
 }
 
+/// 筛选页预览：把配方里的补正顶到这把武器的超限上限，再按目标强化等级算一遍面板数值。
+/// 超限上限本身和等级无关（cap_rec），但换算成面板数值要乘目标等级的强化倍率，所以这里重算。
+fn weapon_info_capped(d: &Defs, repo: &SoloParamRepository, rec: &Rec, base: u32, level: u32, stats: [u32; 5]) -> Option<WInfo> {
+    let w = repo.get::<EquipParamWeapon>(base)?;
+    let rf = repo.get::<ReinforceParamWeapon>(w.reinforce_type_id() as u32 + level)?;
+    let b = [
+        w.attack_base_physics() as f32 * rf.physics_atk_rate(),
+        w.attack_base_magic() as f32 * rf.magic_atk_rate(),
+        w.attack_base_fire() as f32 * rf.fire_atk_rate(),
+        w.attack_base_thunder() as f32 * rf.thunder_atk_rate(),
+        w.attack_base_dark() as f32 * rf.dark_atk_rate(),
+    ];
+    let cor_rate = [rf.correct_strength_rate(), rf.correct_agility_rate(), rf.correct_magic_rate(), rf.correct_faith_rate(), rf.correct_luck_rate()];
+    let req = [w.proper_strength(), w.proper_agility(), w.proper_magic(), w.proper_faith(), w.proper_luck()];
+    let curves = [w.correct_type_physics(), w.correct_type_magic(), w.correct_type_fire(), w.correct_type_thunder(), w.correct_type_dark()];
+    let a = repo.get::<AttackElementCorrectParam>(w.attack_element_correct_id() as u32);
+    let cap = d.items.overlimit.as_ref().and_then(|o| overlimit::cap_rec(&d.lib, rec, o)).map_or(0.0, |x| x.2);
+    let cor: [f32; 5] = match &rec.recipe {
+        Recipe::W { cor: c, .. } => std::array::from_fn(|i| if c[i] > 0.0 { cap } else { 0.0 }),
+        _ => return None,
+    };
+    let mut bonus = [0f32; 5];
+    for e in 0..5 {
+        if b[e] <= 0.0 { continue; }
+        let (Some(a), Some(g)) = (a, repo.get::<CalcCorrectGraph>(curves[e] as u32)) else { continue };
+        let mut short = false;
+        for s in 0..5 {
+            let (on, ow, inf) = aec(a, s, e);
+            if !on { continue; }
+            short |= stats[s] < req[s] as u32;
+            let c = if ow >= 0 { ow as f32 * cor_rate[s] } else { cor[s] * cor_rate[s] };
+            bonus[e] += b[e] * c / 100.0 * inf as f32 / 100.0 * graph(g, stats[s] as f32) / 100.0;
+        }
+        if short { bonus[e] = -0.4 * b[e]; }
+    }
+    Some(WInfo {
+        base: b,
+        bonus,
+        crit: 100.0 + w.throw_atk_rate() as f32,
+        guard: [
+            w.phys_guard_cut_rate() * rf.physics_guard_cut_rate(),
+            w.mag_guard_cut_rate() * rf.magic_guard_cut_rate(),
+            w.fire_guard_cut_rate() * rf.fire_guard_cut_rate(),
+            w.thun_guard_cut_rate() * rf.thunder_guard_cut_rate(),
+            w.dark_guard_cut_rate() * rf.dark_guard_cut_rate(),
+        ],
+        boost: w.stamina_guard_def() as f32 * rf.stamina_guard_def_rate(),
+        cor: std::array::from_fn(|i| cor[i] * cor_rate[i]),
+        cor_rate,
+        req,
+        weight: w.weight(),
+        wep_type: w.wep_type() as u16,
+    })
+}
+
+/// 三个异常槽位里的 spEffect 对应到七种异常类型，供筛选页 m 行的 status 位使用。
+fn status_mask(lib: &Lib, ss: &[i32; 3]) -> u8 {
+    let mut mask = 0u8;
+    for &sp in ss.iter().filter(|&&x| x > 0) {
+        if let Some(k) = (0..STATUS_N).find(|&k| lib.wstat_sp[k].values().any(|&x| x == sp)) {
+            mask |= 1 << k;
+        }
+    }
+    mask
+}
+
+fn metric_lines(d: &Defs, st: &St, pgd: &PlayerGameData, weapons: &[WRow], pos: usize, t0: Instant) -> (String, Option<usize>) {
+    workshop_mox_filter::metric_lines(d, st, pgd, weapons, pos, t0)
+}
+
 /// 关键词搜索用的文字（从第 pos 件起算一批）：防具 名字 + 各条词条的名字和说明，武器 名字 + 简介（补正、战技、特效）+ 说明。返回文字和下一批从哪开始（算完是 None）
 fn search_lines(d: &Defs, st: &St, armor: &[IhArmor], weapons: &[WRow], pos: usize) -> (String, Option<usize>) {
     let lang = ui_lang();
@@ -1027,6 +1227,22 @@ fn details(d: &Defs, st: &St, pgd: &PlayerGameData, want: &str, armor: &[IhArmor
             }
             Want::O(src, k, tgts) => option_lines(d, st, lang, src, k, &tgts, &mut out),
             Want::S => with(|w| w.search_pos = Some(0)),
+            Want::M => {
+                // 参数表没载入（游戏没准备好）就直接回错误，不排队算数值：
+                // 原来会一直空转，筛选页永远「计算中」（审查报告 F7）
+                if unsafe { SoloParamRepository::instance() }.is_err() {
+                    let msg = ["未读取到参数，请退出重新打开装备工坊", "Parameters not loaded. Exit and reopen the workshop."];
+                    let lang = ui_lang();
+                    with(|w| w.result = (w.result.0 + 1, format!("err\t{}", msg[lang])));
+                    log("筛选：未读取到参数，没开始算数值");
+                } else {
+                    with(|w| {
+                        w.metric_pos = Some(0);
+                        w.metric_start = Some(Instant::now());
+                    });
+                    log(&format!("筛选：开始计算 {} 把武器数值", weapons.len()));
+                }
+            }
         }
     }
     out
@@ -1038,7 +1254,18 @@ mod tests {
 
     #[test]
     fn want_text_parses() {
-        let v = parse_want("a 1,2\nw 7\no 3 1 4,5\nnonsense\no x 1 4\ns\n");
-        assert_eq!(v, vec![Want::A(vec![1, 2]), Want::W(vec![7]), Want::O(3, 1, vec![4, 5]), Want::S]);
+        let v = parse_want("a 1,2\nw 7\no 3 1 4,5\nnonsense\no x 1 4\ns\nm\n");
+        assert_eq!(v, vec![Want::A(vec![1, 2]), Want::W(vec![7]), Want::O(3, 1, vec![4, 5]), Want::S, Want::M]);
+    }
+
+    #[test]
+    fn status_mask_uses_the_effect_kind_not_the_slot() {
+        let mut lib = Lib::default();
+        lib.wstat_sp = vec![std::collections::HashMap::new(); STATUS_N];
+        lib.wstat_sp[2].insert(1, 123);
+        lib.wstat_sp[5].insert(2, 456);
+        assert_eq!(status_mask(&lib, &[123, -1, -1]), 1 << 2);
+        assert_eq!(status_mask(&lib, &[-1, 456, -1]), 1 << 5);
+        assert_eq!(status_mask(&lib, &[123, 456, -1]), (1 << 2) | (1 << 5));
     }
 }

@@ -19,10 +19,11 @@ const SYSTEM: [&str; 5] = [
 ];
 
 /// 源码里的文字（界面的、dark_core 发来的原因和名字）
-const SOURCES: [&str; 13] = [
+const SOURCES: [&str; 14] = [
     include_str!("ui.rs"),
     include_str!("ui/codex.rs"),
     include_str!("ui/filter.rs"),
+    include_str!("ui/ui_mox_filter.rs"),
     include_str!("ui/reforge.rs"),
     include_str!("ui/overlimit.rs"),
     include_str!("ui/seal.rs"),

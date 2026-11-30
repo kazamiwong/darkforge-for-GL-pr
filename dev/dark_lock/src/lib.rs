@@ -29,6 +29,7 @@
 //! 认 eldenring.exe 2.7.1.0（1.17.1）和 2.7.2.0（1.17.2）：按各函数开头的字节认版本，都对不上就什么都不做，只在 dark_lock.log 里记一行。
 
 mod gfx;
+mod lib_mox_filter;
 
 use std::cell::Cell;
 use std::ffi::CStr;
@@ -829,11 +830,7 @@ fn discard_file() -> PathBuf {
 
 /// 名单的一行 → (格子, base, 角色名)；说明行、空行、缺列的是 None
 fn discard_line(l: &str) -> Option<(i32, u32, &str)> {
-    if l.trim().is_empty() || l.starts_with('#') {
-        return None;
-    }
-    let f: Vec<&str> = l.split('\t').collect();
-    Some((f.first()?.trim_start_matches('\u{feff}').parse().ok()?, f.get(2)?.parse().ok()?, *f.get(3)?))
+    lib_mox_filter::discard_line(l)
 }
 
 fn with_discarded<R>(who: &Who, f: impl FnOnce(&std::collections::HashSet<u32>) -> R) -> R {
