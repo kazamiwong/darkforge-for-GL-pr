@@ -3066,6 +3066,9 @@ STACK_ALL_NEW = ('dr_gale',)              # 新词条里同名同稀有度也叠
 # 另一个双手的「怒意」是新词条，本来就只认最高）：说明加 STACK_TOP，词条库标 stack = 'top'，rr/affixes.py 写 famtop 行、不建叠加副本，
 # dark_core gear/valfx.rs 同名只挂最好的那件（稀有度最高、同稀有度数值最高）
 STACK_TOP_NATIVE = ('increase_charged_attacks_by_pct', 'increase_damage_with_two_handed_weapons_by_pct')
+# 原版类型的数值词条里改成同稀有度只认一件、不同稀有度照样叠的（用户 2026-11-30「最后一击同时改为不同稀有度才可以叠加」）：
+# 说明加 STACK_SAME，词条库标 stack = 'rar'，rr/affixes.py 写 famrar 行、不建叠加副本，dark_core gear/valfx.rs 每个稀有度只挂数值最高的那件
+STACK_RAR_NATIVE = ('increase_damage_of_final_hit_in_attack_chain_by',)
 # 会再触发别的效果、但同稀有度也能叠的（rr/affixes.py 的 STACK_CHAIN_KEYS，连再挂的效果一起建副本）：去掉原包的不叠加说明。用户 2026-11-05「翔空箭词条改为可以叠加」
 STACK_FREE = ('increase_range_of_bows_by_pct_and_raise_attack_p',)
 
@@ -3087,11 +3090,13 @@ def stack_notes(gear, weapon, report):
             drop = lambda s, line: '\n'.join(l for l in s.split('\n') if l != line)
             for t in list(f.get('text', {}).values()) + [f]:
                 t['zh'], t['en'] = drop(t['zh'], STACK_SAME[0]), drop(t['en'], STACK_SAME[1])
-        if (f.get('group') != '新词条' and k not in STACK_TOP_NATIVE) or f.get('retired') or k in STACK_ALL_NEW:
+        if (f.get('group') != '新词条' and k not in STACK_TOP_NATIVE + STACK_RAR_NATIVE) or f.get('retired') or k in STACK_ALL_NEW:
             continue
-        note = STACK_SAME if k in STACK_NATIVE_NEW else STACK_TOP
+        note = STACK_SAME if k in STACK_NATIVE_NEW + STACK_RAR_NATIVE else STACK_TOP
         if k in STACK_TOP_NATIVE:
             f['stack'] = 'top'
+        elif k in STACK_RAR_NATIVE:
+            f['stack'] = 'rar'
         for r in RAR:
             if r in f.get('text', {}):
                 for lang, line in zip(('zh', 'en'), note):

@@ -211,22 +211,31 @@ fn assign(held: &HashMap<Inst, (usize, Vec<Vec<u8>>)>, want: &[Inst], n: usize) 
 }
 
 /// 同名只认最好的那件的词条（Lib::top_only，famtop 行；用户 2026-11-24「蓄力重击伤害和两个双手握持伤害改为只生效最高稀有度」）：
-/// 每条只留身上稀有度最高、同稀有度位置（数值）最高的那件，一样就留先看到的；别的件不挂（挂着的下面按「不穿了」摘掉）
+/// 每条只留身上稀有度最高、同稀有度位置（数值）最高的那件，一样就留先看到的；别的件不挂（挂着的下面按「不穿了」摘掉）。
+/// 同稀有度只认一件的词条（Lib::rar_only，famrar 行；用户 2026-11-30「最后一击同时改为不同稀有度才可以叠加」）：每个稀有度各留位置最高的那件
 fn keep_top(lib: &Lib, want: &mut Vec<(Inst, String, usize, i16)>) {
-    if lib.top_only.is_empty() {
+    if lib.top_only.is_empty() && lib.rar_only.is_empty() {
         return;
     }
-    let mut best: HashMap<String, (usize, i16, Inst)> = HashMap::new();
-    for (inst, key, r, pos) in want.iter() {
-        if !lib.top_only.contains(key) {
-            continue;
+    // 分组：famtop 整条一组（稀有度不进键），famrar 每个稀有度一组
+    let group = |key: &String, r: usize| -> Option<(String, Option<usize>)> {
+        if lib.top_only.contains(key) {
+            Some((key.clone(), None))
+        } else if lib.rar_only.contains(key) {
+            Some((key.clone(), Some(r)))
+        } else {
+            None
         }
-        let e = best.entry(key.clone()).or_insert((*r, *pos, *inst));
+    };
+    let mut best: HashMap<(String, Option<usize>), (usize, i16, Inst)> = HashMap::new();
+    for (inst, key, r, pos) in want.iter() {
+        let Some(g) = group(key, *r) else { continue };
+        let e = best.entry(g).or_insert((*r, *pos, *inst));
         if (*r, *pos) > (e.0, e.1) {
             *e = (*r, *pos, *inst);
         }
     }
-    want.retain(|(inst, key, ..)| best.get(key).is_none_or(|b| b.2 == *inst));
+    want.retain(|(inst, key, r, _)| group(key, *r).and_then(|g| best.get(&g)).is_none_or(|b| b.2 == *inst));
 }
 
 pub(super) fn tick(d: &Defs, st: &mut St, pgd: &PlayerGameData) {
@@ -458,6 +467,28 @@ mod tests {
         let mut none = vec![w((1, 1, 0), "a", 2, 0)];
         keep_top(&Lib::default(), &mut none);
         assert_eq!(none.len(), 1, "没有 famtop 不动");
+    }
+
+    /// 同稀有度只认一件（famrar）：每个稀有度留位置最高的那件、一样留先看到的，不同稀有度都留；和 famtop 一起用互不干扰
+    #[test]
+    fn keep_top_per_rarity() {
+        let mut lib = Lib::default();
+        lib.rar_only.insert("c".into());
+        lib.top_only.insert("a".into());
+        let w = |inst: Inst, key: &str, r: usize, pos: i16| (inst, key.to_string(), r, pos);
+        let mut want = vec![
+            w((1, 1, 0), "c", 3, -200),
+            w((1, 2, 0), "c", 3, 400),
+            w((2, 3, 0), "c", 2, 0),
+            w((2, 4, 0), "c", 2, 0),
+            w((2, 5, 0), "c", 0, 100),
+            w((1, 1, 1), "a", 1, 0),
+            w((1, 3, 1), "a", 2, 0),
+            w((2, 6, 0), "b", 3, 0),
+        ];
+        keep_top(&lib, &mut want);
+        let got: Vec<Inst> = want.iter().map(|x| x.0).collect();
+        assert_eq!(got, vec![(1, 2, 0), (2, 3, 0), (2, 5, 0), (1, 3, 1), (2, 6, 0)]);
     }
 
     /// 抽位置：落在范围里、均值接近现在的数，取整后再算回来是同一个数

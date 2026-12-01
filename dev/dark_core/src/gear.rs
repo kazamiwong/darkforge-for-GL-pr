@@ -647,6 +647,8 @@ struct Lib {
     fam_by_key: HashMap<String, usize>,
     /// 同名只认身上最好的那件的词条（famtop 行，用户 2026-11-24：蓄力攻击伤害、双手持握伤害）：gear/valfx.rs 只给最好的那件挂
     top_only: HashSet<String>,
+    /// 同稀有度只认最好的那件、不同稀有度照样叠的词条（famrar 行，用户 2026-11-30：连续攻击的最后一击）：gear/valfx.rs 每个稀有度只挂一件
+    rar_only: HashSet<String>,
     /// 词条族的流派（fam 行第 10 列，按出现顺序编号进 arch_names）：护符鉴定按流派挑（用户 2026-11-09）
     fam_arch: Vec<u8>,
     arch_names: Vec<String>,
@@ -1160,6 +1162,11 @@ fn parse_lib(text: &str) -> Result<Lib, String> {
                 let k = num(f[1])? as usize;
                 let key = d.fams.get(k).ok_or_else(|| format!("famtop 的词条 {k} 不存在"))?.key.clone();
                 d.top_only.insert(key);
+            }
+            "famrar" if n >= 2 => {
+                let k = num(f[1])? as usize;
+                let key = d.fams.get(k).ok_or_else(|| format!("famrar 的词条 {k} 不存在"))?.key.clone();
+                d.rar_only.insert(key);
             }
             _ => {}
         }
@@ -5588,6 +5595,9 @@ mod tests {
             assert!(lib.top_only.contains(k) && lib.fam_by_key.contains_key(k), "{k} 不在 famtop 里：{:?}", lib.top_only);
         }
         assert_eq!(lib.top_only.len(), 2, "{:?}", lib.top_only);
+        let k = "increase_damage_of_final_hit_in_attack_chain_by";
+        assert!(lib.rar_only.contains(k) && lib.fam_by_key.contains_key(k), "{k} 不在 famrar 里：{:?}", lib.rar_only);
+        assert_eq!(lib.rar_only.len(), 1, "{:?}", lib.rar_only);
     }
 
     /// 强化映射：每种原版强化类型四个稀有度 × 全能都有、编号不重、材料组都有

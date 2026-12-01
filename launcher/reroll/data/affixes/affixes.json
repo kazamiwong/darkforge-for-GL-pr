@@ -1,7 +1,7 @@
 {
  "_说明": "词条库（阶段 1：迁移原包的词条）。由 dev\\item_system\\extract_affixes.py 从 RNG Lands 原包提取，不要手改；规则见 dev\\item_system\\词条一览.md、设计文档.md 第 8 节。权重 / 分布里的数字都是原包里的件数。",
  "source": "packs\\Ruby\\recommended increased difficulty",
- "time": "2026-11-29 19:16:56",
+ "time": "2026-11-30 14:26:50",
  "rarities": [
   "Common",
   "Rare",
@@ -15230,8 +15230,8 @@
    }
   },
   "increase_damage_of_final_hit_in_attack_chain_by": {
-   "zh": "连续攻击的最后一记攻击伤害＋#％",
-   "en": "Increase damage of final hit in attack chain by #%",
+   "zh": "连续攻击的最后一记攻击伤害＋#％\n不同稀有度可叠加",
+   "en": "Increase damage of final hit in attack chain by #%\nStacks with different rarities",
    "suffix": [
     "commitment",
     "专注"
@@ -15258,20 +15258,20 @@
    },
    "text": {
     "Epic": {
-     "en": "Increase damage of final hit in attack chain by 23%",
-     "zh": "连续攻击的最后一记攻击伤害＋23％"
+     "en": "Increase damage of final hit in attack chain by 23%\nStacks with different rarities",
+     "zh": "连续攻击的最后一记攻击伤害＋23％\n不同稀有度可叠加"
     },
     "Rare": {
-     "en": "Increase damage of final hit in attack chain by 16%",
-     "zh": "连续攻击的最后一记攻击伤害＋16％"
+     "en": "Increase damage of final hit in attack chain by 16%\nStacks with different rarities",
+     "zh": "连续攻击的最后一记攻击伤害＋16％\n不同稀有度可叠加"
     },
     "Common": {
-     "en": "Increase damage of final hit in attack chain by 11%",
-     "zh": "连续攻击的最后一记攻击伤害＋11％"
+     "en": "Increase damage of final hit in attack chain by 11%\nStacks with different rarities",
+     "zh": "连续攻击的最后一记攻击伤害＋11％\n不同稀有度可叠加"
     },
     "Legendary": {
-     "en": "Increase damage of final hit in attack chain by 30%",
-     "zh": "连续攻击的最后一记攻击伤害＋30％"
+     "en": "Increase damage of final hit in attack chain by 30%\nStacks with different rarities",
+     "zh": "连续攻击的最后一记攻击伤害＋30％\n不同稀有度可叠加"
     }
    },
    "tal": {
@@ -15304,6 +15304,7 @@
      1200
     ]
    },
+   "stack": "rar",
    "vrand": {
     "main": 0,
     "nums": {
@@ -15325,12 +15326,12 @@
       "mu": 11.0,
       "sigma": 1.5625,
       "tpl": [
-       "连续攻击的最后一记攻击伤害＋{0}％",
-       "Increase damage of final hit in attack chain by {0}%"
+       "连续攻击的最后一记攻击伤害＋{0}％\n不同稀有度可叠加",
+       "Increase damage of final hit in attack chain by {0}%\nStacks with different rarities"
       ],
       "span": [
-       "连续攻击的最后一记攻击伤害＋7.9~14.1％",
-       "Increase damage of final hit in attack chain by 7.9~14.1%"
+       "连续攻击的最后一记攻击伤害＋7.9~14.1％\n不同稀有度可叠加",
+       "Increase damage of final hit in attack chain by 7.9~14.1%\nStacks with different rarities"
       ],
       "rows": [
        7002800
@@ -15386,12 +15387,12 @@
       "mu": 15.75517,
       "sigma": 2.125,
       "tpl": [
-       "连续攻击的最后一记攻击伤害＋{0}％",
-       "Increase damage of final hit in attack chain by {0}%"
+       "连续攻击的最后一记攻击伤害＋{0}％\n不同稀有度可叠加",
+       "Increase damage of final hit in attack chain by {0}%\nStacks with different rarities"
       ],
       "span": [
-       "连续攻击的最后一记攻击伤害＋12.8~20.2％",
-       "Increase damage of final hit in attack chain by 12.8~20.2%"
+       "连续攻击的最后一记攻击伤害＋12.8~20.2％\n不同稀有度可叠加",
+       "Increase damage of final hit in attack chain by 12.8~20.2%\nStacks with different rarities"
       ],
       "rows": [
        7002810
@@ -15447,12 +15448,12 @@
       "mu": 23.0,
       "sigma": 2.1875,
       "tpl": [
-       "连续攻击的最后一记攻击伤害＋{0}％",
-       "Increase damage of final hit in attack chain by {0}%"
+       "连续攻击的最后一记攻击伤害＋{0}％\n不同稀有度可叠加",
+       "Increase damage of final hit in attack chain by {0}%\nStacks with different rarities"
       ],
       "span": [
-       "连续攻击的最后一记攻击伤害＋18.6~27.4％",
-       "Increase damage of final hit in attack chain by 18.6~27.4%"
+       "连续攻击的最后一记攻击伤害＋18.6~27.4％\n不同稀有度可叠加",
+       "Increase damage of final hit in attack chain by 18.6~27.4%\nStacks with different rarities"
       ],
       "rows": [
        7002820
@@ -15508,12 +15509,12 @@
       "mu": 30.0,
       "sigma": 2.1875,
       "tpl": [
-       "连续攻击的最后一记攻击伤害＋{0}％",
-       "Increase damage of final hit in attack chain by {0}%"
+       "连续攻击的最后一记攻击伤害＋{0}％\n不同稀有度可叠加",
+       "Increase damage of final hit in attack chain by {0}%\nStacks with different rarities"
       ],
       "span": [
-       "连续攻击的最后一记攻击伤害＋25.6~34.4％",
-       "Increase damage of final hit in attack chain by 25.6~34.4%"
+       "连续攻击的最后一记攻击伤害＋25.6~34.4％\n不同稀有度可叠加",
+       "Increase damage of final hit in attack chain by 25.6~34.4%\nStacks with different rarities"
       ],
       "rows": [
        7002830
