@@ -3048,6 +3048,7 @@ class Extract:
 #   取最高稀有度：新词条（dark_core 积木引擎 / 玩家脚本 / dark_core 只认身上稀有度最高的那件）、武器特效（双持时）。
 # 命中时触发（原句「与同稀有度的相同或其他［命中时］效果不叠加」，2026-11-13 用户同意改成 STACK_ONHIT）、召唤类附近触发「同名效果不叠加」
 # 规则不一样，各用各的说法
+# STACK_SAME / STACK_TOP 的文字 launcher/reroll/rr/affixes.py 也有一份（STACK_SAME_LINE / STACK_TOP_LINE，关掉数值随机时换说明用），改的话两边一起改
 STACK_SAME = ('不同稀有度可叠加', 'Stacks with different rarities')
 STACK_TOP = ('同名词条只有稀有度最高的生效', 'Only the highest rarity of this effect applies')
 STACK_TOP_WPN = ('双持时，同名特效只有稀有度最高的生效', 'When dual-wielding, only the highest rarity of this special applies')

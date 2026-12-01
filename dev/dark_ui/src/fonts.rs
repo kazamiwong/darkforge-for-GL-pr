@@ -19,12 +19,18 @@ const SYSTEM: [&str; 5] = [
 ];
 
 /// 源码里的文字（界面的、dark_core 发来的原因和名字）
-const SOURCES: [&str; 14] = [
+const SOURCES: [&str; 19] = [
     include_str!("ui.rs"),
     include_str!("ui/codex.rs"),
     include_str!("ui/filter.rs"),
     include_str!("ui/ui_mox_filter.rs"),
     include_str!("ui/reforge.rs"),
+    // 筛选页、搜索的提示文字也在这几个文件里（2026-11-30 补上：以前没列，字体图集不装常用汉字表时会缺字）
+    include_str!("ui/reforge_mox_filter.rs"),
+    include_str!("ui/pinyin.rs"),
+    include_str!("data_mox_filter.rs"),
+    include_str!("../../dark_core/src/gear/workshop_mox_filter.rs"),
+    include_str!("../../dark_core/src/gear/gear_mox_filter.rs"),
     include_str!("ui/overlimit.rs"),
     include_str!("ui/seal.rs"),
     include_str!("ui/curse.rs"),

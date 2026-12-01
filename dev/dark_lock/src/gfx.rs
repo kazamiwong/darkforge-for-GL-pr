@@ -568,8 +568,13 @@ mod tests {
             let Some(b) = sample(src) else { continue };
             let p = super::patch(&b).unwrap().expect("没认出格子元件");
             assert!(super::patch(&p).unwrap().is_none(), "二次改写应该不动");
-            let out = std::env::var("RNG_LOCK_TEST_OUT").unwrap_or_else(|_| ".".into());
-            std::fs::write(format!("{out}/{dst}.gfx"), &p).unwrap();
+            // 写到 RNG_LOCK_TEST_OUT（没设就写系统临时目录）：以前默认写当前目录，会把仓库里的 inv / box / err_inv.gfx 换成改写过的，
+            // 之后 patch_adds_discard 读到已经带红叉的样本就失败
+            let out = std::env::var_os("RNG_LOCK_TEST_OUT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("dark_lock_test"));
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join(format!("{dst}.gfx")), &p).unwrap();
             println!("{dst}: {} -> {}", b.len(), p.len());
         }
     }

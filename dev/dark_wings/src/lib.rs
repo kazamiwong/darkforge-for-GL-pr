@@ -1422,7 +1422,13 @@ mod tests {
     fn shipped_ini_is_default() {
         // 包里带的 dark_wings.ini 每一行都认得出来，数值和代码里的默认值一致（改默认值时两边一起改）；
         // debug 测试时可以开着，打包脚本会拦住 debug = 1
-        let (c, bad) = parse_cfg(include_str!("../../../dll/dark_wings/dark_wings.ini"));
+        // dll\ 不进源码仓库（.gitignore）：运行时读，新克隆的仓库里没有这个文件就跳过，不能用 include_str!（编译都过不了）
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dll/dark_wings/dark_wings.ini");
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            eprintln!("没有 {}（源码仓库不带 dll\\），跳过", p.display());
+            return;
+        };
+        let (c, bad) = parse_cfg(&text);
         assert!(bad.is_empty(), "{bad:?}");
         assert_eq!(Cfg { debug: false, ..c }, Cfg::default());
     }

@@ -1314,7 +1314,8 @@ impl App {
             self.send("骨灰转换 开".into());
         }
         if ui.button("骨灰状态写进日志##ashst") {
-            self.send_line("骨灰状态");
+            // 「骨灰状态」由 dark_core gear/devgive.rs 处理，读的是 devgive_req.txt（以前写进 devsp_req.txt，rules.rs 看不懂、按了没反应）
+            self.send("骨灰状态".to_string());
         }
         ui.text_wrapped(concat!("dark_core.log 里搜「骨灰：」看换成了哪个容器（稀有度 0 普通 ~ 3 传说、前缀、词条、集结）；",
                                 "搜「骨灰召唤：」看召唤：召唤的是哪个容器、专注消耗和原版比，每只召唤物的血量上限和预期比（看稀有度、坚韧有没有生效），",

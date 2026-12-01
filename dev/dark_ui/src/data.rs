@@ -72,7 +72,6 @@ impl Api {
         if miss.is_empty() { "函数都在".into() } else { format!("dark_core 缺 {}（dark_core 和 dark_ui 不是同一版）", miss.join("、")) }
     }
 
-    /// (接口版本, 窗口该不该开着)
     /// (接口版本, 窗口该不该开着, 入口：0 装备工坊、1 魇印、2 七咒)
     pub fn state(&self) -> (u32, bool, usize) {
         let v = unsafe { (self.state)() };
@@ -444,31 +443,6 @@ fn unesc(s: &str) -> String {
     s.replace("\\n", "\n")
 }
 
-/// m 行 res 列（流派名）专用的完整还原：core 侧 esc 转义了 \\ \t \n \r 四种，这里对应还原。
-/// 搜索文字那路的 unesc 只还原 \n（生成约定不同），不共用（审查报告 F8）。
-fn unesc_res(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c == '\\' {
-            match it.next() {
-                Some('\\') => out.push('\\'),
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some(x) => {
-                    out.push('\\');
-                    out.push(x);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 fn csv_f32(s: &str) -> [f32; 5] {
     std::array::from_fn(|i| s.split(',').nth(i).and_then(|x| x.parse().ok()).unwrap_or(0.0))
 }
@@ -606,7 +580,9 @@ impl Snap {
                         status: n(19).clamp(0, 127) as u8,
                         status_vals: [0.0; 7],
                         status_first: 0,
-                        res: f.get(20).map(|x| unesc_res(x)).unwrap_or_default().split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
+                        // res 列和别的文字列一样经 dark_core workshop.rs 的 esc（Tab 换空格、去掉 \r、换行写成 \n，反斜杠不转义），
+                        // 所以用同一个 unesc 还原（以前单独按「四种都转义」还原，原文里的「反斜杠 + t / r」会被解错）
+                        res: f.get(20).map(|x| unesc(x)).unwrap_or_default().split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
                     });
                 }
                 "ms" if f.len() >= 4 => {

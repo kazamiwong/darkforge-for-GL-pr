@@ -3236,7 +3236,9 @@ fn list_clear_slot(file: &str, list: &str, what: &str, slot: i32) {
     if gone == 0 {
         return;
     }
-    let ok = fs::write(&p, keep.join("\n") + "\n").is_ok();
+    // 先写 .tmp 再改名（和 dark_lock、记录的写法一样）：写到一半出错不会把整份名单弄坏
+    let tmp = p.with_extension("txt.tmp");
+    let ok = fs::write(&tmp, keep.join("\n") + "\n").and_then(|_| fs::rename(&tmp, &p)).is_ok();
     log(&format!("{list}：格子 {slot} 是刚建的角色，清掉这个格子以前的 {gone} 条{what}{}", if ok { "" } else { "（写不进去）" }));
 }
 
@@ -3459,12 +3461,14 @@ fn free(d: &Defs, st: &St, held: &HashSet<(usize, u32)>) -> [Vec<u32>; NCAT] {
 
 const LOCK_FILE: &str = "lock_items.txt";
 
-/// dark_lock 的锁定名单里这个角色的（类, 编号）：一行「格子<TAB>类别<TAB>编号（武器不含强化等级）<TAB>角色名」
+/// dark_lock 的锁定名单里这个格子的（类, 编号）：一行「格子<TAB>类别<TAB>编号（武器不含强化等级）<TAB>角色名」。
+/// 只按格子认，角色名只是方便看：和 dark_lock（背包里的锁头、不能卖）、dark_sell 一样（2026-11-30 统一，见 dev/存档与角色记录.md）。
+/// 以前这里还要角色名对上，背包里显示锁着的装备，工坊、批量弃置却当没锁。刚建的角色由 start_fresh 清掉这个格子以前的条目
 fn locked_keys(text: &str, who: &(i32, String)) -> HashSet<(usize, u32)> {
     text.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
-            (f.len() >= 4 && f[0].parse::<i32>().ok() == Some(who.0) && f[3] == who.1)
+            (f.len() >= 3 && !f[0].starts_with('#') && f[0].trim_start_matches('\u{feff}').parse::<i32>().ok() == Some(who.0))
                 .then(|| Some((f[1].parse::<usize>().ok()?, f[2].parse::<u32>().ok()?)))
                 .flatten()
         })
@@ -6070,9 +6074,10 @@ mod tests {
 
     #[test]
     fn locks() {
-        let t = "# 注释\n2\t0\t240010000\t褪色者\n2\t1\t30000500\t褪色者\n3\t0\t240020000\t褪色者\n2\t2\t20001\t别人\n";
+        // 只按格子认（和 dark_lock、dark_sell 一样）：同格子别的名字也算，别的格子不算
+        let t = "# 注释\n2\t0\t240010000\t褪色者\n2\t1\t30000500\t褪色者\n3\t0\t240020000\t褪色者\n2\t2\t20001\t别人\n2\t0\t240030000\n";
         let k = locked_keys(t, &(2, "褪色者".into()));
-        assert_eq!(k, HashSet::from([(0, 240010000), (1, 30000500)]));
+        assert_eq!(k, HashSet::from([(0, 240010000), (1, 30000500), (2, 20001), (0, 240030000)]));
     }
 
     #[test]

@@ -1112,7 +1112,7 @@ def invoke_launch(ctx, Rand, Coop=False):
         host('  正在生成重随包（没变就沿用上次的；要重做约 5 秒）...')
     write_player('正在生成这一局的游戏数据（没变化时几秒就好，要重做约 ' + ('20' if Rand else '5') + ' 秒）……')
     if not invoke_reroll_generate(ctx, py, Rand, seed, state):
-        write_err('重随失败，没有启动游戏。')
+        write_err('生成游戏数据失败，没有启动游戏。')
         return
     core.write_text(ctx.WorldFile, ctx.WorldSuffix)     # 状态显示、诊断包读这一份
     if Coop:

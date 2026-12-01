@@ -338,5 +338,6 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as e:
-        print('  [错误] 重随失败：%s: %s' % (type(e).__name__, e), flush=True)
+        # 带 [错误] 的行玩家界面看得见：不写「重随」这类开发用语（2026-11-30）
+        print('  [错误] 生成游戏数据失败：%s: %s' % (type(e).__name__, e), flush=True)
         sys.exit(1)

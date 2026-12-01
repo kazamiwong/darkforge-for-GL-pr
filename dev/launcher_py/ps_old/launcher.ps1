@@ -1960,7 +1960,7 @@ function Invoke-Launch([bool]$Rand, [bool]$Coop = $false) {
     if ($Rand) { Write-Host '  正在生成重随包（没变就沿用上次的；要重做约 20 秒，刚重新随机化过约 25 秒）...' } else { Write-Host '  正在生成重随包（没变就沿用上次的；要重做约 5 秒）...' }
     Write-Player ('正在生成这一局的游戏数据（没变化时几秒就好，要重做约 ' + $(if ($Rand) { '20' } else { '5' }) + ' 秒）……')
     if (-not (Invoke-RerollGenerate $py $Rand $seed $state)) {
-        Write-Err '重随失败，没有启动游戏。'
+        Write-Err '生成游戏数据失败，没有启动游戏。'
         return
     }
     [System.IO.File]::WriteAllText($WorldFile, $script:WorldSuffix)     # 状态显示、诊断包读这一份

@@ -121,7 +121,7 @@ dev/item_system                 launcher/dfl  ──调用──▶ launcher/rer
 |---|---|
 | `更新日志.txt` | UTF-8 带 BOM，CRLF |
 | `launcher/reroll/settings.json`、`launcher/reroll/data/guide.json` | UTF-8 无 BOM，LF |
-| Python 源码 | UTF-8 无 BOM，大多是 LF；少数几个是 CRLF（例如 `launcher/reroll/erlib.py`），照原样 |
+| Python 源码 | UTF-8 无 BOM，LF（`dev/boss_mods/build.py` 例外：CRLF，它的多行字符串是写进游戏脚本的 Lua，别转） |
 | Rust 源码 | 各文件不一样：dark_core 大多 LF，`*_mox_filter.rs` 是 CRLF；dark_lock、`dark_sell/src/lib.rs` 是 CRLF；dark_ui 见它的文档 9.2 节 |
 | 本文件和各 `数据与接口.md` | UTF-8 无 BOM，LF |
 | 启动器写的 `YAFSML.ini` 等 | 见 [`dev/launcher_py/移植约定.md`](dev/launcher_py/移植约定.md) 的编码清单 |
@@ -166,7 +166,7 @@ DLL 读文本时容忍 BOM 和 CRLF；DLL 写的记录、重随写的定义文�
 - 重随在副本目录上跑：把 `reroll.CORE_DIR` / `SELL_DIR` 指到副本，输出也写到副本，见 [reroll 文档第 8 节](launcher/reroll/数据与接口.md)。
 - Rust：在各 crate 目录 `cargo test --release`（要先按 README 配好仓库外的 `.cargo/config.toml`）。
   - dark_core：环境变量 `DR_DEFS_DIR` 指向一份新的重随输出时，会多跑一组用真实定义文件的测试。
-  - dark_lock：先设 `RNG_LOCK_TEST_OUT` 指向一个临时目录，不然测试会覆盖仓库里的 `.gfx` 样本。
+  - dark_lock：`patch_samples` 把改写后的样本写到 `RNG_LOCK_TEST_OUT`（没设就是系统临时目录），不会动仓库里的 `.gfx`。
   - dark_ui：还可以用离线预览工具 `src/bin/preview.rs` 出截图，见它的文档第 7 节。
 - 改了词条库要重新跑 `extract_affixes.py`，看 `提取报告.txt`，再用副本重随核对 `affixes.txt`。
 - 能在游戏里验证的改动，提交说明里写明「已实测」还是「未实测」。

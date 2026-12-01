@@ -368,6 +368,21 @@ def value_random(ctx):
     return bool(ctx.S.get('affix_value_random', True))
 
 
+# 叠加说明的两句（和 dev/item_system/extract_affixes.py 的 STACK_TOP / STACK_SAME 一字不差）
+STACK_TOP_LINE = ('同名词条只有稀有度最高的生效', 'Only the highest rarity of this effect applies')
+STACK_SAME_LINE = ('不同稀有度可叠加', 'Stacks with different rarities')
+
+
+def stack_text(ctx, f, text, lang):
+    """famtop 词条（同名只认最高）靠 dark_core gear/valfx.rs 的 keep_top，它只管词条数值随机的占位行。
+    关掉数值随机时各件挂的是原版效果行（不建叠加副本）：同稀有度同一个效果只算一次、不同稀有度照样叠，
+    说明里那句换成「不同稀有度可叠加」，和实际一致（2026-11-30）"""
+    if f.get('stack') != 'top' or value_random(ctx):
+        return text
+    i = 0 if lang == 'zh' else 1
+    return '\n'.join(STACK_SAME_LINE[i] if l == STACK_TOP_LINE[i] else l for l in text.split('\n'))
+
+
 def val_pool(ctx):
     """词条数值随机的占位行：VAL_POOL_BASE 起 VAL_POOL_N 行，先照第一条随机词条的效果行抄（dark_core 用之前整行重写，不会原样挂）"""
     ctx.val_pool = []
@@ -606,7 +621,7 @@ def template_texts(ctx):
             s = f['suffix'][1] if lang == 'zh' else f['suffix'][0]
             for r, t in f['tal'].items():
                 tag = lib['rarity_tag'][r][lang]
-                sent = procs.annotate(ctx, key, lang, f['text'][r][lang])
+                sent = procs.annotate(ctx, key, lang, stack_text(ctx, f, f['text'][r][lang], lang))
                 first = sent.split('\n')[0]
                 add['Name'][t] = '%s %s护符' % (tag, s) if lang == 'zh' else '%s Amulet of %s' % (tag, s)
                 if len(first) <= INFO_CAP:
@@ -1253,8 +1268,8 @@ def write_def(ctx, path):
         for r_i, r in enumerate(RAR):
             if r in f['sp']:
                 # 触发词条的说明加一行「伤害随…提升」（rr/procs.py）
-                L.append('famr\t%d\t%d\t%d\t%d\t%s\t%s' % (k, r_i, f['sp'][r], f['tal'].get(r, -1), esc(procs.annotate(ctx, key, 'zh', f['text'][r]['zh'])),
-                                                          esc(procs.annotate(ctx, key, 'en', f['text'][r]['en']))))
+                L.append('famr\t%d\t%d\t%d\t%d\t%s\t%s' % (k, r_i, f['sp'][r], f['tal'].get(r, -1), esc(procs.annotate(ctx, key, 'zh', stack_text(ctx, f, f['text'][r]['zh'], 'zh'))),
+                                                          esc(procs.annotate(ctx, key, 'en', stack_text(ctx, f, f['text'][r]['en'], 'en')))))
         L += val_lines(ctx, k, f, key)
     if getattr(ctx, 'val_pool', None):
         L.append('valpool' + '\t' + ','.join(map(str, ctx.val_pool)))
