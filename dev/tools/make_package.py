@@ -52,7 +52,9 @@ EXCL = ['launcher/game_path.txt', 'launcher/randomizer_settings_path.txt', 'laun
         '*.tmp', '*.prev', '*.prev.*', '*.bak', '*.bak_*', '*.packinfo.tmp', '*.rnglands.bak',
         # 源码仓库（用户 2026-11-16 传到 GitHub xp271/darkforge）：git 自己的文件不发
         '.git/*', '.git', '.gitignore', '.gitattributes',     # .git：git 工作目录（worktree，比如联机分支的文件夹）里它是指向主仓库的一个文件
-        'README.md']      # 源码仓库的说明（给看源码的人，链接指向不发的「说明」文件夹）；LICENSE（GPL-3.0）随包发
+        'README.md',      # 源码仓库的说明（给看源码的人，链接指向不发的「说明」文件夹）；LICENSE（GPL-3.0）随包发
+        # 协作用的数据与接口文档（用户 2026-11-30「在不同模块下整理一份数据和接口规范使用文档方便协作」）：给看源码的人，不发
+        'CONTRIBUTING.md', '*/数据与接口.md']
 # 上面排除了但要发的（用户 2026-11-16「带个说明文件进去」：mods 文件夹本身不发，里面这份怎么加 mod 的说明要发；说明文件不发的规矩对它例外）
 KEEP = ['mods/使用说明.txt']
 EMPTY_DIRS = ('yafsml/log/', 'yafsml/cache/', 'randomizer/spoiler_logs/')
