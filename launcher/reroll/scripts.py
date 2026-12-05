@@ -18,9 +18,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import emevd  # noqa: E402
-import erlib  # noqa: E402from sc import arena, avatarfix, bells, clergyfix, bossarena, bossaward, bossmods, darkshop, difficulty, extragrace, forge, grace, gracelook, guide, hks, identify, inherit,loadouts, lock, lostarena, runebank, sell, slot, story, sounds, start, training, twin, wish, wishstone, wspages, notes, varrefix  # noqa: E402
+import erlib  # noqa: E402
 import esd  # noqa: E402
-
+from sc import arena, avatarfix, bells, clergyfix, bossarena, bossaward, bossmods, darkshop, difficulty, extragrace, forge, grace, gracelook, guide, hks, identify, inherit, loadouts, lock, lostarena, runebank, sell, slot, story, sounds, start, training, twin, wish, wishstone, wspages, notes, varrefix  # noqa: E402
 from sc.common import LANGS, SETTINGS, TALK, Ctx, last_with, vanilla  # noqa: E402
 from sc.esdutil import ROOT, dup_picks, write_check  # noqa: E402
 
